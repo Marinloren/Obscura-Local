@@ -325,7 +325,7 @@ async fn bind_udp(addr: SocketAddr, log: &Logger) -> Result<UdpSocket> {
         Ok(socket) => Ok(socket),
         Err(error) => Err(bail_with_log(
             log,
-            format!("cannot bind UDP on {addr}: {error}"),
+            format!("cannot bind UDP on {addr}: {}", explain_bind_error(addr, &error)),
         )),
     }
 }
@@ -333,11 +333,79 @@ async fn bind_udp(addr: SocketAddr, log: &Logger) -> Result<UdpSocket> {
 async fn bind_tcp(addr: SocketAddr, log: &Logger) -> Result<TcpListener> {
     match TcpListener::bind(addr).await {
         Ok(listener) => Ok(listener),
-        Err(error) => Err(bail_with_log(
-            log,
-            format!("cannot bind TCP on {addr}: {error}"),
-        )),
+        Err(listener_error) => {
+            // A UDP bind failure on the same port usually has the same cause.
+            let udp_hint = UdpSocket::bind(addr)
+                .await
+                .err()
+                .map(|error| explain_bind_error(addr, &error));
+            Err(bail_with_log(
+                log,
+                format!(
+                    "cannot bind TCP on {addr}: {}{}",
+                    explain_bind_error(addr, &listener_error),
+                    udp_hint
+                        .map(|hint| format!(" (UDP: {hint})"))
+                        .unwrap_or_default()
+                ),
+            ))
+        }
     }
+}
+
+/// Turn a raw bind error into something the user can act on.
+///
+/// On Windows a bind to a port already in use can surface as WSAEACCES (10013)
+/// instead of WSAEADDRINUSE, and ports reserved by Hyper-V/WinNAT are refused
+/// for non-elevated processes. Both cases are reported explicitly.
+fn explain_bind_error(addr: SocketAddr, error: &std::io::Error) -> String {
+    let detail = error.to_string();
+    let code = error.raw_os_error();
+    let port = addr.port();
+
+    #[cfg(windows)]
+    {
+        // 10013 = WSAEACCES, 10048 = WSAEADDRINUSE, 10049 = WSAEADDRNOTAVAIL.
+        match code {
+            Some(10013) => {
+                return format!(
+                    "{detail}. Порт {port} недоступен: он занят другим процессом, \
+                     зарезервирован Hyper-V/WinNAT или требует прав администратора. \
+                     Проверьте: netstat -ano | findstr :{port} и \
+                     netsh interface ipv4 show excludedportrange protocol=udp. \
+                     Укажите другой порт в конфиге или запустите от администратора."
+                );
+            }
+            Some(10048) => {
+                return format!(
+                    "{detail}. Порт {port} уже занят другим процессом. \
+                     Найдите его: netstat -ano | findstr :{port}, \
+                     либо укажите другой порт."
+                );
+            }
+            Some(10049) => {
+                return format!(
+                    "{detail}. Адрес {addr} не принадлежит этой машине. \
+                     Проверьте значение server.bind в конфиге."
+                );
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        // Privileged ports below 1024 need root on Unix.
+        if addr.port() < 1024 {
+            return format!(
+                "{detail}. Порт {port} является привилегированным: \
+                 запустите сервис от root или назначьте процессу возможность \
+                 bound-on-low-port (например, setcap 'cap_net_bind_service=+ep')."
+            );
+        }
+    }
+
+    detail
 }
 
 async fn recv_datagram(
