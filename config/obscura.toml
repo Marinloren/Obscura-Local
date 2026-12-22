@@ -1,0 +1,48 @@
+# Obscura Local 1.0.0 — пример конфигурации.
+#
+# Файл можно положить рядом с исполняемым файлом как obscura.toml,
+# передать явно через --config PATH или запустить GUI без файла:
+# тогда используются значения по умолчанию.
+
+[server]
+# Адрес прослушивания. Порт 53 требует прав администратора на Windows
+# и root на Linux; для быстрой проверки используйте высокий порт.
+bind = "127.0.0.1:5353"
+udp_enabled = true
+tcp_enabled = true
+
+# Таймаут одного запроса к апстриму, миллисекунды.
+request_timeout_ms = 5000
+# Сколько запросов обрабатывается одновременно.
+max_parallel = 64
+
+# Ограничение сверху для TTL, полученного от апстрима.
+cache_ttl_seconds = 300
+# Время жизни отрицательных ответов (NXDOMAIN, REFUSED).
+negative_ttl_seconds = 60
+max_cache_entries = 1024
+
+# Записывать каждое разрешённое имя в журнал (имена попадают в лог).
+log_queries = false
+
+[policy]
+# Строгий режим: при отказе всех шифрованных апстримов возвращается SERVFAIL,
+# а незашифрованный DNS не используется даже как запасной вариант.
+strict = true
+# Максимальный backoff для недоступного апстрима, секунд.
+max_backoff_seconds = 60
+
+[resolver]
+# Поддерживаются DoH (https://), DoT (dot://) и, при strict = false,
+# обычный незашифрованный DNS (udp://).
+endpoints = [
+  "https://cloudflare-dns.com/dns-query",
+  "https://dns.google/dns-query",
+  "https://dns.quad9.net/dns-query"
+]
+
+[system_dns]
+# Восстановить прежние настройки системного DNS при остановке сервиса.
+restore_on_exit = true
+# Как часто watchdog проверяет, что прокси всё ещё отвечает, секунд.
+watchdog_interval_seconds = 15

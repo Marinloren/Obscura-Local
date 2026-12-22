@@ -1,0 +1,845 @@
+//! Desktop control panel built with egui.
+
+use anyhow::{Context, Result};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::config::Config;
+use crate::diagnostics::{ConnectivityReport, Diagnostics, DomainReport, ProbeState};
+use crate::dns;
+use crate::logging::{Event, Level, Logger};
+use crate::resolver::{EndpointHealth, ResolverPool};
+use crate::server::Running;
+use crate::sysdns::{ApplyResult, SystemDns, Watchdog};
+
+const TABS: [&str; 5] = ["Обзор", "Настройки", "Диагностика", "Системный DNS", "Журнал"];
+
+pub fn run(config_path: Option<PathBuf>) -> Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([860.0, 640.0])
+            .with_min_inner_size([720.0, 520.0])
+            .with_title("Obscura Local"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Obscura Local",
+        options,
+        Box::new(move |_cc| Ok(Box::new(ObscuraApp::new(config_path.clone())))),
+    )
+    .map_err(|e| anyhow::anyhow!("GUI error: {e:?}"))
+}
+
+enum Pending {
+    Domain(DomainReport),
+    Resolvers(Vec<EndpointHealth>),
+    Connectivity(ConnectivityReport),
+    SystemDns(std::result::Result<ApplyResult, String>),
+    Message(String),
+}
+
+struct ObscuraApp {
+    config: Config,
+    config_path: PathBuf,
+    logger: Logger,
+    runtime: Option<tokio::runtime::Runtime>,
+    running: Option<Running>,
+    watchdog: Option<Watchdog>,
+    system_dns: Option<Arc<SystemDns>>,
+    status: String,
+    tab: usize,
+    domain: String,
+    pending_rx: mpsc::Receiver<Pending>,
+    pending_tx: mpsc::Sender<Pending>,
+    domain_report: Option<DomainReport>,
+    resolvers: Vec<EndpointHealth>,
+    connectivity: Option<ConnectivityReport>,
+    busy: bool,
+    endpoints_text: String,
+    sysdns_message: String,
+}
+
+impl ObscuraApp {
+    fn new(config_path: Option<PathBuf>) -> Self {
+        let path = Config::resolve_path(config_path.as_deref());
+        let config = Config::load(&path).unwrap_or_default();
+        let logger = Logger::new(512);
+        let (pending_tx, pending_rx) = mpsc::channel();
+        Self {
+            config,
+            config_path: path,
+            logger,
+            runtime: None,
+            running: None,
+            watchdog: None,
+            system_dns: None,
+            status: "Служба остановлена".to_string(),
+            tab: 0,
+            domain: "example.com".to_string(),
+            pending_rx,
+            pending_tx,
+            domain_report: None,
+            resolvers: Vec::new(),
+            connectivity: None,
+            busy: false,
+            endpoints_text: String::new(),
+            sysdns_message: String::new(),
+        }
+    }
+
+    fn ensure_runtime(&mut self) -> Result<()> {
+        if self.runtime.is_none() {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("cannot build the tokio runtime")?;
+            self.runtime = Some(runtime);
+        }
+        Ok(())
+    }
+
+    fn start_service(&mut self) {
+        if self.running.is_some() {
+            return;
+        }
+        if let Err(error) = self.config.validate() {
+            self.status = format!("Ошибка конфигурации: {error}");
+            self.logger.error(self.status.clone());
+            return;
+        }
+        let runtime = match self.ensure_runtime() {
+            Ok(()) => self.runtime.as_ref().expect("runtime initialised"),
+            Err(error) => {
+                self.status = format!("{error}");
+                return;
+            }
+        };
+        match Running::spawn(runtime, &self.config, self.logger.clone()) {
+            Ok(handle) => {
+                self.running = Some(handle);
+                self.status = format!("Запуск на {}", self.config.server.bind);
+                self.logger.info(format!("service start requested on {}", self.config.server.bind));
+            }
+            Err(error) => {
+                self.status = format!("Не удалось запустить службу: {error}");
+                self.logger.error(self.status.clone());
+            }
+        }
+    }
+
+    fn stop_service(&mut self) {
+        if let Some(handle) = self.running.take() {
+            handle.stop();
+            self.status = "Остановка…".to_string();
+            self.logger.info("service stop requested");
+        }
+        if let Some(mut watchdog) = self.watchdog.take() {
+            watchdog.stop();
+        }
+    }
+
+    fn save_config(&mut self) {
+        self.config.resolver.endpoints = self
+            .endpoints_text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect();
+        match self.config.save(&self.config_path) {
+            Ok(()) => {
+                self.status = format!("Настройки сохранены в {}", self.config_path.display());
+                self.logger.info(self.status.clone());
+            }
+            Err(error) => {
+                self.status = format!("Ошибка сохранения: {error}");
+                self.logger.error(self.status.clone());
+            }
+        }
+    }
+
+    fn check_domain(&mut self) {
+        if self.busy {
+            return;
+        }
+        let name = self.domain.trim().to_string();
+        if name.is_empty() {
+            self.status = "Укажите домен для проверки".to_string();
+            return;
+        }
+        let config = self.config.clone();
+        let tx = self.pending_tx.clone();
+        let runtime = match self.ensure_runtime() {
+            Ok(()) => self.runtime.as_ref().expect("runtime initialised"),
+            Err(error) => {
+                self.status = format!("{error}");
+                return;
+            }
+        };
+        self.busy = true;
+        self.status = format!("Проверка {name}…");
+        runtime.spawn(async move {
+            let result = async {
+                let pool = ResolverPool::new(
+                    config.resolver.endpoints.clone(),
+                    config.request_timeout(),
+                    config.max_backoff(),
+                    !config.policy.strict,
+                )?;
+                let diagnostics = Diagnostics::new(pool, Duration::from_secs(4));
+                let report = diagnostics.check_domain(&name, dns::TYPE_A).await;
+                Ok::<DomainReport, anyhow::Error>(report)
+            }
+            .await;
+            match result {
+                Ok(report) => {
+                    let _ = tx.send(Pending::Domain(report));
+                }
+                Err(error) => {
+                    let _ = tx.send(Pending::Message(format!("Диагностика не выполнена: {error}")));
+                }
+            }
+        });
+    }
+
+    fn refresh_resolvers(&mut self) {
+        if self.busy {
+            return;
+        }
+        let config = self.config.clone();
+        let tx = self.pending_tx.clone();
+        let runtime = match self.ensure_runtime() {
+            Ok(()) => self.runtime.as_ref().expect("runtime initialised"),
+            Err(error) => {
+                self.status = format!("{error}");
+                return;
+            }
+        };
+        self.busy = true;
+        self.status = "Опрос резолверов…".to_string();
+        runtime.spawn(async move {
+            let result = async {
+                let pool = ResolverPool::new(
+                    config.resolver.endpoints.clone(),
+                    config.request_timeout(),
+                    config.max_backoff(),
+                    !config.policy.strict,
+                )?;
+                Ok::<Vec<EndpointHealth>, anyhow::Error>(pool.health().await)
+            }
+            .await;
+            match result {
+                Ok(health) => {
+                    let _ = tx.send(Pending::Resolvers(health));
+                }
+                Err(error) => {
+                    let _ = tx.send(Pending::Message(format!("Резолверы недоступны: {error}")));
+                }
+            }
+        });
+    }
+
+    fn check_connectivity(&mut self) {
+        if self.busy {
+            return;
+        }
+        let config = self.config.clone();
+        let tx = self.pending_tx.clone();
+        let runtime = match self.ensure_runtime() {
+            Ok(()) => self.runtime.as_ref().expect("runtime initialised"),
+            Err(error) => {
+                self.status = format!("{error}");
+                return;
+            }
+        };
+        self.busy = true;
+        self.status = "Проверка связности…".to_string();
+        runtime.spawn(async move {
+            let result = async {
+                let pool = ResolverPool::new(
+                    config.resolver.endpoints.clone(),
+                    config.request_timeout(),
+                    config.max_backoff(),
+                    !config.policy.strict,
+                )?;
+                let diagnostics = Diagnostics::new(pool, Duration::from_secs(4));
+                Ok::<ConnectivityReport, anyhow::Error>(diagnostics.connectivity().await)
+            }
+            .await;
+            match result {
+                Ok(report) => {
+                    let _ = tx.send(Pending::Connectivity(report));
+                }
+                Err(error) => {
+                    let _ = tx.send(Pending::Message(format!("Проверка не выполнена: {error}")));
+                }
+            }
+        });
+    }
+
+    fn system_dns_manager(&mut self) -> Arc<SystemDns> {
+        if self.system_dns.is_none() {
+            let path = self
+                .config_path
+                .parent()
+                .map(|parent| parent.join("system-dns.toml"))
+                .unwrap_or_else(|| PathBuf::from("system-dns.toml"));
+            self.system_dns = Some(Arc::new(SystemDns::new(path, self.logger.clone())));
+        }
+        self.system_dns.as_ref().unwrap().clone()
+    }
+
+    fn apply_system_dns(&mut self) {
+        let manager = self.system_dns_manager();
+        let bind = match self.config.socket_addr() {
+            Ok(addr) => addr,
+            Err(error) => {
+                self.sysdns_message = format!("{error}");
+                return;
+            }
+        };
+        let tx = self.pending_tx.clone();
+        std::thread::spawn(move || {
+            let result = manager.apply(bind);
+            let _ = tx.send(Pending::SystemDns(result.map_err(|e| e.to_string())));
+        });
+        self.sysdns_message = "Применение системных настроек…".to_string();
+    }
+
+    fn restore_system_dns(&mut self) {
+        let manager = self.system_dns_manager();
+        let tx = self.pending_tx.clone();
+        std::thread::spawn(move || {
+            let result = manager.restore();
+            let _ = tx.send(Pending::SystemDns(result.map_err(|e| e.to_string())));
+        });
+        self.sysdns_message = "Восстановление системных настроек…".to_string();
+    }
+
+    fn poll_pending(&mut self) {
+        while let Ok(message) = self.pending_rx.try_recv() {
+            self.busy = false;
+            match message {
+                Pending::Domain(report) => {
+                    self.status = format!("Проверка завершена: {}", report.verdict.label());
+                    self.domain_report = Some(report);
+                }
+                Pending::Resolvers(health) => {
+                    let failing = health.iter().filter(|h| !h.healthy).count();
+                    self.status = format!("Резолверов: {}, проблемных: {failing}", health.len());
+                    self.resolvers = health;
+                }
+                Pending::Connectivity(report) => {
+                    self.status = "Проверка связности завершена".to_string();
+                    self.connectivity = Some(report);
+                }
+                Pending::SystemDns(result) => match result {
+                    Ok(applied) => {
+                        self.sysdns_message = format!(
+                            "Изменено: {}{}",
+                            applied.changed.join(", "),
+                            if applied.skipped.is_empty() {
+                                String::new()
+                            } else {
+                                format!("; пропущено: {}", applied.skipped.join(", "))
+                            }
+                        );
+                        self.status = self.sysdns_message.clone();
+                    }
+                    Err(error) => {
+                        self.sysdns_message = format!("Ошибка: {error}");
+                        self.status = self.sysdns_message.clone();
+                        self.logger.error(self.sysdns_message.clone());
+                    }
+                },
+                Pending::Message(message) => {
+                    self.status = message;
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for ObscuraApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_pending();
+
+        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                for (index, title) in TABS.iter().enumerate() {
+                    let selected = self.tab == index;
+                    if ui.selectable_label(selected, *title).clicked() {
+                        self.tab = index;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(&self.status);
+                });
+            });
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+            0 => self.tab_overview(ui),
+            1 => self.tab_settings(ui),
+            2 => self.tab_diagnostics(ui),
+            3 => self.tab_system_dns(ui),
+            _ => self.tab_log(ui),
+        });
+
+        ctx.request_repaint_after(Duration::from_millis(400));
+    }
+}
+
+impl ObscuraApp {
+    fn tab_overview(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Obscura Local");
+        ui.label("Локальный DNS-прокси с шифрованием и диагностикой");
+        ui.separator();
+
+        ui.label(format!(
+            "Апстримов в пуле: {} (строгий режим: {})",
+            self.config.resolver.endpoints.len(),
+            if self.config.policy.strict {
+                "включён"
+            } else {
+                "выключен"
+            }
+        ));
+
+        let service_state: (String, bool) = match &self.running {
+            None => ("Остановлена".to_string(), false),
+            Some(handle) => match handle.status() {
+                Ok(addr) => (format!("Работает на {addr}"), true),
+                Err(message) if message == "starting" => ("Запускается…".to_string(), true),
+                Err(message) => (format!("Ошибка: {message}"), false),
+            },
+        };
+        ui.horizontal(|ui| {
+            ui.label("Состояние службы:");
+            ui.colored_label(
+                if service_state.1 {
+                    egui::Color32::LIGHT_GREEN
+                } else {
+                    egui::Color32::LIGHT_RED
+                },
+                service_state.0,
+            );
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(self.running.is_none(), egui::Button::new("Запустить DNS"))
+                .clicked()
+            {
+                self.start_service();
+            }
+            if ui
+                .add_enabled(self.running.is_some(), egui::Button::new("Остановить"))
+                .clicked()
+            {
+                self.stop_service();
+            }
+            if ui.button("Проверить резолверы").clicked() {
+                self.refresh_resolvers();
+            }
+        });
+        ui.separator();
+
+        if let Some(handle) = self.running.clone() {
+            let metrics = handle.metrics_snapshot();
+            egui::Grid::new("metrics").num_columns(2).show(ui, |ui| {
+                grid_row(ui, "Запросов", &metrics.queries.to_string());
+                grid_row(ui, "UDP / TCP", &format!("{} / {}", metrics.udp, metrics.tcp));
+                grid_row(ui, "Кэш: попадания", &format!("{} ({:.0}%)", metrics.cache_hits, metrics.hit_ratio()));
+                grid_row(ui, "Кэш: записи", &metrics.cache_entries.to_string());
+                grid_row(
+                    ui,
+                    "Кэш: вытеснено",
+                    &metrics.cache_evictions.to_string(),
+                );
+                grid_row(ui, "Ошибок апстрима", &metrics.upstream_errors.to_string());
+                grid_row(ui, "Отклонено запросов", &(metrics.refused + metrics.invalid).to_string());
+                grid_row(ui, "Активных запросов", &metrics.active.to_string());
+                grid_row(
+                    ui,
+                    "Аптайм",
+                    &metrics
+                        .uptime_seconds
+                        .map(format_duration)
+                        .unwrap_or_else(|| "—".to_string()),
+                );
+            });
+        } else {
+            ui.label("Служба не запущена. Нажмите «Запустить DNS».");
+        }
+
+        ui.separator();
+        ui.colored_label(
+            egui::Color32::GRAY,
+            "DoH/DoT шифруют только участок до резолвера. Это не VPN: обход блокировок по IP, SNI или DPI не гарантируется.",
+        );
+    }
+
+    fn tab_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Настройки");
+        ui.label(&format!("Файл: {}", self.config_path.display()));
+        ui.add_space(4.0);
+        egui::Grid::new("settings").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+            ui.label("Адрес прослушивания");
+            ui.text_edit_singleline(&mut self.config.server.bind);
+            ui.end_row();
+
+            ui.label("Таймаут запроса, мс");
+            ui.add(egui::DragValue::new(&mut self.config.server.request_timeout_ms).range(200..=60000));
+            ui.end_row();
+
+            ui.label("Параллельных запросов");
+            ui.add(egui::DragValue::new(&mut self.config.server.max_parallel).range(1..=4096));
+            ui.end_row();
+
+            ui.label("Кэш: потолок TTL, с");
+            ui.add(egui::DragValue::new(&mut self.config.server.cache_ttl_seconds).range(0..=86400));
+            ui.end_row();
+
+            ui.label("Кэш: negative TTL, с");
+            ui.add(egui::DragValue::new(&mut self.config.server.negative_ttl_seconds).range(1..=3600));
+            ui.end_row();
+
+            ui.label("Кэш: записей");
+            ui.add(egui::DragValue::new(&mut self.config.server.max_cache_entries).range(1..=100000));
+            ui.end_row();
+
+            ui.label("UDP");
+            ui.checkbox(&mut self.config.server.udp_enabled, "включён");
+            ui.end_row();
+
+            ui.label("TCP");
+            ui.checkbox(&mut self.config.server.tcp_enabled, "включён");
+            ui.end_row();
+
+            ui.label("Журналировать запросы");
+            ui.checkbox(&mut self.config.server.log_queries, "записывать имена в журнал");
+            ui.end_row();
+
+            ui.label("Строгий режим");
+            ui.checkbox(&mut self.config.policy.strict, "без plaintext fallback");
+            ui.end_row();
+
+            ui.label("Backoff, с");
+            ui.add(egui::DragValue::new(&mut self.config.policy.max_backoff_seconds).range(1..=3600));
+            ui.end_row();
+
+            ui.label("Watchdog, с");
+            ui.add(
+                egui::DragValue::new(&mut self.config.system_dns.watchdog_interval_seconds)
+                    .range(1..=300),
+            );
+            ui.end_row();
+
+            ui.label("Восстановление DNS при выходе");
+            ui.checkbox(&mut self.config.system_dns.restore_on_exit, "включено");
+            ui.end_row();
+        });
+
+        ui.add_space(8.0);
+        ui.label("Апстримы DNS — по одному на строку (https://…, dot://host:853):");
+        if self.endpoints_text.is_empty() {
+            self.endpoints_text = self.config.resolver.endpoints.join("\n");
+        }
+        ui.add(
+            egui::TextEdit::multiline(&mut self.endpoints_text)
+                .desired_rows(5)
+                .desired_width(f32::INFINITY),
+        );
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Сохранить настройки").clicked() {
+                if self.running.is_some() {
+                    self.status = "Остановите службу перед сохранением".to_string();
+                } else {
+                    self.save_config();
+                }
+            }
+            if ui.button("Сбросить к значениям по умолчанию").clicked() {
+                self.config = Config::default();
+                self.endpoints_text = self.config.resolver.endpoints.join("\n");
+                self.status = "Восстановлены значения по умолчанию (не сохранены)".to_string();
+            }
+        });
+    }
+
+    fn tab_diagnostics(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Диагностика");
+        ui.horizontal(|ui| {
+            ui.label("Домен");
+            ui.text_edit_singleline(&mut self.domain);
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Проверить"))
+                .clicked()
+            {
+                self.check_domain();
+            }
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Связность"))
+                .clicked()
+            {
+                self.check_connectivity();
+            }
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Резолверы"))
+                .clicked()
+            {
+                self.refresh_resolvers();
+            }
+        });
+        ui.separator();
+
+        if self.busy {
+            ui.spinner();
+            ui.label("Выполняется проверка…");
+        }
+
+        if let Some(report) = self.domain_report.clone() {
+            ui.add_space(6.0);
+            ui.strong(format!("{} — {}", report.name, report.verdict.label()));
+            ui.label(report.verdict.description());
+            ui.label(format!(
+                "Тип запроса: {}, адресов получено: {}",
+                crate::dns::type_name(report.qtype),
+                report.address_list()
+            ));
+            if !report.addresses.is_empty() {
+                ui.label(format!(
+                    "Адреса: {}",
+                    report
+                        .addresses
+                        .iter()
+                        .map(|ip| ip.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            ui.add_space(4.0);
+            egui::Grid::new("domain-outcomes")
+                .num_columns(4)
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.strong("Резолвер");
+                    ui.strong("Статус");
+                    ui.strong("Задержка");
+                    ui.strong("Адреса");
+                    ui.end_row();
+                    for outcome in &report.outcomes {
+                        ui.label(&outcome.endpoint);
+                        let color = match outcome.error {
+                            Some(_) => egui::Color32::LIGHT_RED,
+                            None if outcome.rcode == 0 => egui::Color32::LIGHT_GREEN,
+                            None => egui::Color32::YELLOW,
+                        };
+                        ui.colored_label(color, outcome.status());
+                        ui.label(format!("{} мс", outcome.latency_ms));
+                        ui.label(
+                            outcome
+                                .addresses
+                                .iter()
+                                .map(|ip| ip.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        );
+                        ui.end_row();
+                    }
+                });
+            for note in &report.notes {
+                ui.label(format!("• {note}"));
+            }
+        }
+
+        if let Some(report) = self.connectivity.clone() {
+            ui.add_space(10.0);
+            ui.strong("Связность");
+            egui::Grid::new("connectivity")
+                .num_columns(3)
+                .striped(true)
+                .show(ui, |ui| {
+                    for probe in &report.probes {
+                        let color = match probe.state {
+                            ProbeState::Ok => egui::Color32::LIGHT_GREEN,
+                            ProbeState::Failed => egui::Color32::LIGHT_RED,
+                        };
+                        ui.colored_label(color, probe.name.clone());
+                        ui.label(probe.detail.clone());
+                        ui.label(
+                            probe
+                                .latency_ms
+                                .map(|ms| format!("{ms} мс"))
+                                .unwrap_or_else(|| "—".to_string()),
+                        );
+                        ui.end_row();
+                    }
+                });
+        }
+
+        if !self.resolvers.is_empty() {
+            ui.add_space(10.0);
+            ui.strong("Состояние апстримов");
+            egui::Grid::new("resolver-health")
+                .num_columns(6)
+                .striped(true)
+                .show(ui, |ui| {
+                    for entry in &self.resolvers {
+                        ui.colored_label(
+                            if entry.healthy {
+                                egui::Color32::LIGHT_GREEN
+                            } else {
+                                egui::Color32::LIGHT_RED
+                            },
+                            entry.endpoint.clone(),
+                        );
+                        ui.label(if entry.encrypted { "шифрование" } else { "plaintext" });
+                        ui.label(
+                            entry
+                                .last_latency_ms
+                                .map(|ms| format!("{ms} мс"))
+                                .unwrap_or_else(|| "—".to_string()),
+                        );
+                        ui.label(format!(
+                            "ошибок: {} (подряд: {})",
+                            entry.errors, entry.consecutive_failures
+                        ));
+                        if entry.backoff_seconds > 0 {
+                            ui.label(format!("backoff {} с", entry.backoff_seconds));
+                        } else {
+                            ui.label("—");
+                        }
+                        ui.label(
+                            entry
+                                .last_error
+                                .clone()
+                                .unwrap_or_else(|| "—".to_string()),
+                        );
+                        ui.end_row();
+                    }
+                });
+        }
+    }
+
+    fn tab_system_dns(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Системный DNS");
+        let manager = self.system_dns_manager();
+        if !manager.is_supported() {
+            ui.colored_label(egui::Color32::YELLOW, "Платформа не поддерживается.");
+            return;
+        }
+        if !manager.has_privileges() {
+            ui.colored_label(
+                egui::Color32::YELLOW,
+                "Нет прав на изменение системных настроек. Запустите Obscura от администратора.",
+            );
+        }
+        ui.label(&format!("Файл снимка: {}", manager.state_path().display()));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("Показать текущие DNS").clicked() {
+                match manager.read_current() {
+                    Ok(interfaces) => {
+                        self.sysdns_message = if interfaces.is_empty() {
+                            "Системные DNS не настроены".to_string()
+                        } else {
+                            interfaces
+                                .iter()
+                                .map(|i| format!("{}: {}", i.name, i.addresses.join(", ")))
+                                .collect::<Vec<_>>()
+                                .join(" | ")
+                        };
+                    }
+                    Err(error) => self.sysdns_message = format!("Ошибка: {error}"),
+                }
+            }
+            let enabled = manager.has_privileges() && self.running.is_some();
+            if ui
+                .add_enabled(enabled, egui::Button::new("Применить к системе"))
+                .clicked()
+            {
+                self.apply_system_dns();
+            }
+            if ui
+                .add_enabled(manager.has_snapshot(), egui::Button::new("Восстановить"))
+                .clicked()
+            {
+                self.restore_system_dns();
+            }
+        });
+        if !self.sysdns_message.is_empty() {
+            ui.add_space(6.0);
+            ui.label(&self.sysdns_message);
+        }
+        ui.separator();
+        ui.colored_label(
+            egui::Color32::GRAY,
+            "Кнопка «Применить» доступна только при запущенной службе: watchdog вернёт исходные \
+             настройки, если прокси перестанет отвечать. После аварии снимок можно восстановить \
+             вручную командой `obscura-local dns disable`.",
+        );
+        if manager.has_snapshot() {
+            if let Ok(snapshot) = manager.read_snapshot() {
+                ui.label(format!(
+                    "Активный снимок: адрес {}, интерфейсов: {}",
+                    snapshot.applied_address,
+                    snapshot.interfaces.len()
+                ));
+            }
+        }
+    }
+
+    fn tab_log(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Журнал");
+        ui.horizontal(|ui| {
+            if ui.button("Очистить").clicked() {
+                self.logger.clear();
+            }
+            if ui.button("Обновить").clicked() {}
+        });
+        ui.separator();
+        let events: Vec<Event> = self.logger.events();
+        egui::ScrollArea::vertical()
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("log").num_columns(3).show(ui, |ui| {
+                    for event in events.iter().rev() {
+                        let color = match event.level {
+                            Level::Info => egui::Color32::GRAY,
+                            Level::Warn => egui::Color32::YELLOW,
+                            Level::Error => egui::Color32::LIGHT_RED,
+                        };
+                        ui.colored_label(color, event.timestamp());
+                        ui.colored_label(color, event.level.label());
+                        ui.label(&event.message);
+                        ui.end_row();
+                    }
+                });
+            });
+    }
+}
+
+fn grid_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.label(label);
+    ui.label(value);
+    ui.end_row();
+}
+
+fn format_duration(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let secs = seconds % 60;
+    if hours > 0 {
+        format!("{hours} ч {minutes} мин")
+    } else if minutes > 0 {
+        format!("{minutes} мин {secs} с")
+    } else {
+        format!("{secs} с")
+    }
+}

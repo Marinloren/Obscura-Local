@@ -1,0 +1,423 @@
+//! Local DNS service: UDP and TCP listeners in front of the resolver pool.
+
+use crate::cache::Cache;
+use crate::config::Config;
+use crate::dns;
+use crate::logging::Logger;
+use crate::resolver::ResolverPool;
+use anyhow::Result;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{watch, Mutex, Semaphore};
+
+const MAX_DATAGRAM: usize = 4096;
+
+/// Outcome of the startup phase: the bound address or the reason binding failed.
+pub type StartResult = std::result::Result<SocketAddr, String>;
+
+/// Counters exposed to the control panel and the CLI.
+#[derive(Debug, Default)]
+pub struct Metrics {
+    pub queries: AtomicU64,
+    pub udp: AtomicU64,
+    pub tcp: AtomicU64,
+    pub cache_hits: AtomicU64,
+    pub cache_misses: AtomicU64,
+    pub upstream_errors: AtomicU64,
+    pub refused: AtomicU64,
+    pub invalid: AtomicU64,
+    pub active: AtomicU64,
+    pub cache_entries: AtomicU64,
+    pub cache_evictions: AtomicU64,
+    started_unix: AtomicU64,
+}
+
+impl Metrics {
+    pub fn mark_started(&self) {
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.started_unix.store(seconds, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> MetricsSnapshot {
+        let started = self.started_unix.load(Ordering::Relaxed);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        MetricsSnapshot {
+            queries: self.queries.load(Ordering::Relaxed),
+            udp: self.udp.load(Ordering::Relaxed),
+            tcp: self.tcp.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            cache_misses: self.cache_misses.load(Ordering::Relaxed),
+            upstream_errors: self.upstream_errors.load(Ordering::Relaxed),
+            refused: self.refused.load(Ordering::Relaxed),
+            invalid: self.invalid.load(Ordering::Relaxed),
+            active: self.active.load(Ordering::Relaxed),
+            cache_entries: self.cache_entries.load(Ordering::Relaxed),
+            cache_evictions: self.cache_evictions.load(Ordering::Relaxed),
+            uptime_seconds: (started > 0).then(|| now.saturating_sub(started)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MetricsSnapshot {
+    pub queries: u64,
+    pub udp: u64,
+    pub tcp: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub upstream_errors: u64,
+    pub refused: u64,
+    pub invalid: u64,
+    pub active: u64,
+    pub cache_entries: u64,
+    pub cache_evictions: u64,
+    pub uptime_seconds: Option<u64>,
+}
+
+impl MetricsSnapshot {
+    pub fn hit_ratio(&self) -> f64 {
+        let total = self.cache_hits + self.cache_misses;
+        if total == 0 {
+            0.0
+        } else {
+            self.cache_hits as f64 * 100.0 / total as f64
+        }
+    }
+}
+
+/// Shared state handed to every connection task.
+#[derive(Clone)]
+struct Service {
+    resolver: Arc<ResolverPool>,
+    cache: Arc<Mutex<Cache>>,
+    metrics: Arc<Metrics>,
+    log: Logger,
+    permits: Arc<Semaphore>,
+    log_queries: bool,
+}
+
+impl Service {
+    /// Resolve one query, serving it from the cache when possible.
+    async fn handle(&self, query: Vec<u8>) -> Vec<u8> {
+        self.metrics.queries.fetch_add(1, Ordering::Relaxed);
+
+        let message = match dns::parse(&query) {
+            Ok(message) => message,
+            Err(error) => {
+                self.metrics.invalid.fetch_add(1, Ordering::Relaxed);
+                self.log
+                    .warn(format!("malformed query rejected: {error}"));
+                return dns::refused(&query);
+            }
+        };
+        if message.header.opcode() != 0 || message.questions.len() != 1 {
+            self.metrics.refused.fetch_add(1, Ordering::Relaxed);
+            return dns::refused(&query);
+        }
+
+        let key = dns::cache_key(&query);
+        {
+            let mut cache = self.cache.lock().await;
+            if let Some(hit) = cache.get(&key, Instant::now()) {
+                self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .cache_entries
+                    .store(cache.len() as u64, Ordering::Relaxed);
+                let mut answer = hit;
+                dns::patch_id(&mut answer, &query);
+                return answer;
+            }
+        }
+        self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+
+        match self.resolver.resolve(&query).await {
+            Ok(answer) => {
+                let parsed = dns::parse(&answer).ok();
+                let rcode = parsed.as_ref().map(|m| m.header.rcode()).unwrap_or(0);
+                let negative = matches!(rcode, 3 | 5);
+                if let Some(seconds) = parsed.as_ref().and_then(|m| m.cache_ttl()) {
+                    let mut cache = self.cache.lock().await;
+                    cache.insert(key, answer.clone(), Some(seconds), negative);
+                    self.metrics
+                        .cache_entries
+                        .store(cache.len() as u64, Ordering::Relaxed);
+                }
+                if let Some(parsed) = parsed.as_ref() {
+                    if parsed.header.tc() {
+                        self.log.warn(
+                            "upstream answer is truncated (TC=1); the client should retry over TCP",
+                        );
+                    }
+                }
+                if self.log_queries {
+                    if let Some(question) = parsed.as_ref().and_then(|m| m.question()) {
+                        self.log.info(format!(
+                            "{} {} -> rcode {} ({} records)",
+                            question.name,
+                            dns::type_name(question.qtype),
+                            rcode,
+                            parsed.as_ref().map(|m| m.answers.len()).unwrap_or(0)
+                        ));
+                    }
+                }
+                answer
+            }
+            Err(error) => {
+                self.metrics
+                    .upstream_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                self.log.warn(format!("upstream failure: {error}"));
+                dns::servfail(&query)
+            }
+        }
+    }
+}
+
+/// Run the DNS service until `stop` is triggered.
+///
+/// The startup outcome is published on `ready`: the bound address on success,
+/// or the binding error so the caller can report it immediately.
+pub async fn run(
+    config: &Config,
+    log: Logger,
+    mut stop: watch::Receiver<bool>,
+    ready: watch::Sender<StartResult>,
+    metrics: Arc<Metrics>,
+) -> Result<()> {
+    let addr = config.socket_addr()?;
+    let resolver = Arc::new(ResolverPool::new(
+        config.resolver.endpoints.clone(),
+        config.request_timeout(),
+        config.max_backoff(),
+        !config.policy.strict,
+    )?);
+    let cache = Arc::new(Mutex::new(Cache::new(
+        config.server.max_cache_entries,
+        config.cache_ttl(),
+        config.negative_ttl(),
+    )));
+    metrics.mark_started();
+    let service = Service {
+        resolver,
+        cache,
+        metrics: metrics.clone(),
+        log: log.clone(),
+        permits: Arc::new(Semaphore::new(config.server.max_parallel.max(1))),
+        log_queries: config.server.log_queries,
+    };
+
+    let udp = if config.server.udp_enabled {
+        match bind_udp(addr, &log).await {
+            Ok(socket) => Some(Arc::new(socket)),
+            Err(error) => {
+                let _ = ready.send(Err(error.to_string()));
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+    let tcp = if config.server.tcp_enabled {
+        match bind_tcp(addr, &log).await {
+            Ok(listener) => Some(Arc::new(listener)),
+            Err(error) => {
+                let _ = ready.send(Err(error.to_string()));
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+
+    let bound = udp
+        .as_ref()
+        .map(|socket| socket.local_addr())
+        .or_else(|| tcp.as_ref().map(|listener| listener.local_addr()))
+        .transpose()?
+        .unwrap_or(addr);
+    let _ = ready.send(Ok(bound));
+    log.info(format!(
+        "DNS service listening on {bound} (udp={}, tcp={}, strict={})",
+        udp.is_some(),
+        tcp.is_some(),
+        config.policy.strict
+    ));
+
+    let mut buffer = vec![0u8; MAX_DATAGRAM];
+    let mut prune = tokio::time::interval(Duration::from_secs(30));
+    prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    log.info("DNS service stopping");
+                    break;
+                }
+            }
+            _ = prune.tick() => {
+                let mut cache = service.cache.lock().await;
+                cache.prune(Instant::now());
+                service.metrics.cache_entries.store(cache.len() as u64, Ordering::Relaxed);
+                service
+                    .metrics
+                    .cache_evictions
+                    .store(cache.stats().evictions, Ordering::Relaxed);
+            }
+            received = recv_datagram(udp.as_ref(), &mut buffer) => {
+                if let Some((socket, len, peer)) = received {
+                    let query = buffer[..len].to_vec();
+                    let service = service.clone();
+                    tokio::spawn(async move {
+                        let _permit = match Arc::clone(&service.permits).acquire_owned().await {
+                            Ok(permit) => permit,
+                            Err(_) => return,
+                        };
+                        service.metrics.active.fetch_add(1, Ordering::Relaxed);
+                        service.metrics.udp.fetch_add(1, Ordering::Relaxed);
+                        let answer = service.handle(query).await;
+                        service.metrics.active.fetch_sub(1, Ordering::Relaxed);
+                        if let Err(error) = socket.send_to(&answer, peer).await {
+                            service.log.warn(format!("cannot reply to {peer}: {error}"));
+                        }
+                    });
+                }
+            }
+            accepted = accept_connection(tcp.as_ref()) => {
+                if let Some((stream, peer)) = accepted {
+                    let service = service.clone();
+                    tokio::spawn(async move {
+                        let _permit = match Arc::clone(&service.permits).acquire_owned().await {
+                            Ok(permit) => permit,
+                            Err(_) => return,
+                        };
+                        service.metrics.active.fetch_add(1, Ordering::Relaxed);
+                        service.metrics.tcp.fetch_add(1, Ordering::Relaxed);
+                        if let Err(error) = serve_connection(stream, &service).await {
+                            service.log.warn(format!("TCP session with {peer} failed: {error}"));
+                        }
+                        service.metrics.active.fetch_sub(1, Ordering::Relaxed);
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bail_with_log(log: &Logger, message: String) -> anyhow::Error {
+    log.error(message.clone());
+    anyhow::anyhow!(message)
+}
+
+async fn bind_udp(addr: SocketAddr, log: &Logger) -> Result<UdpSocket> {
+    match UdpSocket::bind(addr).await {
+        Ok(socket) => Ok(socket),
+        Err(error) => Err(bail_with_log(
+            log,
+            format!("cannot bind UDP on {addr}: {error}"),
+        )),
+    }
+}
+
+async fn bind_tcp(addr: SocketAddr, log: &Logger) -> Result<TcpListener> {
+    match TcpListener::bind(addr).await {
+        Ok(listener) => Ok(listener),
+        Err(error) => Err(bail_with_log(
+            log,
+            format!("cannot bind TCP on {addr}: {error}"),
+        )),
+    }
+}
+
+async fn recv_datagram(
+    socket: Option<&Arc<UdpSocket>>,
+    buffer: &mut [u8],
+) -> Option<(Arc<UdpSocket>, usize, SocketAddr)> {
+    let socket = socket?;
+    match socket.recv_from(buffer).await {
+        Ok((len, peer)) => Some((socket.clone(), len, peer)),
+        Err(_) => None,
+    }
+}
+
+async fn accept_connection(listener: Option<&Arc<TcpListener>>) -> Option<(TcpStream, SocketAddr)> {
+    let listener = listener?;
+    match listener.accept().await {
+        Ok((stream, peer)) => Some((stream, peer)),
+        Err(_) => None,
+    }
+}
+
+async fn serve_connection(mut stream: TcpStream, service: &Service) -> Result<()> {
+    let mut length = [0u8; 2];
+    stream.read_exact(&mut length).await?;
+    let size = u16::from_be_bytes(length) as usize;
+    if size < 12 || size > MAX_DATAGRAM {
+        return Ok(());
+    }
+    let mut query = vec![0u8; size];
+    stream.read_exact(&mut query).await?;
+    let answer = service.handle(query).await;
+    if answer.len() <= u16::MAX as usize {
+        stream
+            .write_all(&(answer.len() as u16).to_be_bytes())
+            .await?;
+        stream.write_all(&answer).await?;
+        stream.flush().await.ok();
+    }
+    Ok(())
+}
+
+/// Control surface used by the GUI and the CLI.
+#[derive(Clone)]
+pub struct Running {
+    pub metrics: Arc<Metrics>,
+    status_rx: watch::Receiver<StartResult>,
+    stop_tx: watch::Sender<bool>,
+}
+
+impl Running {
+    /// Start the service on an existing tokio runtime.
+    pub fn spawn(runtime: &tokio::runtime::Runtime, config: &Config, log: Logger) -> Result<Self> {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (status_tx, status_rx) = watch::channel::<StartResult>(Err("starting".to_string()));
+        let metrics = Arc::new(Metrics::default());
+        let shared = metrics.clone();
+        let config = config.clone();
+        let log = log.clone();
+        runtime.spawn(async move {
+            if let Err(error) = run(&config, log.clone(), stop_rx, status_tx, shared).await {
+                log.error(format!("DNS service stopped: {error}"));
+            }
+        });
+        Ok(Self {
+            metrics,
+            status_rx,
+            stop_tx,
+        })
+    }
+
+    /// Latest startup outcome: the bound address, or the binding error.
+    pub fn status(&self) -> StartResult {
+        self.status_rx.borrow().clone()
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop_tx.send(true);
+    }
+
+    pub fn metrics_snapshot(&self) -> MetricsSnapshot {
+        self.metrics.snapshot()
+    }
+}

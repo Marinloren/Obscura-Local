@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Obscura Local
+Comment=Local DNS-over-HTTPS client
+Exec=obscura-local
+Icon=obscura-local
+Terminal=false
+Type=Application
+Categories=Network;Security;

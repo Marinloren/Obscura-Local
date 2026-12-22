@@ -1,0 +1,575 @@
+//! System DNS integration: snapshot, apply, restore and a crash-safe watchdog.
+//!
+//! The module shells out to the platform's own configuration tools
+//! (`Set-DnsClientServerAddress` on Windows, `nmcli` on Linux) and stores the
+//! previous settings on disk so they can be restored after a crash.
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::net::{SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::dns;
+use crate::logging::Logger;
+
+const SNAPSHOT_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InterfaceDns {
+    pub name: String,
+    pub family: u8,
+    pub addresses: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub version: u32,
+    pub taken_at: u64,
+    pub applied_address: String,
+    pub interfaces: Vec<InterfaceDns>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ApplyResult {
+    pub changed: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
+/// Reads, applies and restores system DNS settings.
+pub struct SystemDns {
+    state_file: PathBuf,
+    log: Logger,
+}
+
+impl SystemDns {
+    pub fn new(state_file: PathBuf, log: Logger) -> Self {
+        Self { state_file, log }
+    }
+
+    pub fn state_path(&self) -> &Path {
+        &self.state_file
+    }
+
+    pub fn is_supported(&self) -> bool {
+        cfg!(any(windows, target_os = "linux"))
+    }
+
+    /// True when the process can modify system settings.
+    pub fn has_privileges(&self) -> bool {
+        #[cfg(windows)]
+        {
+            Command::new("net")
+                .arg("session")
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            unsafe { libc_geteuid() == 0 }
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            false
+        }
+    }
+
+    /// Current DNS servers of every interface that has any configured.
+    pub fn read_current(&self) -> Result<Vec<InterfaceDns>> {
+        #[cfg(windows)]
+        {
+            self.read_current_windows()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.read_current_linux()
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            bail!("system DNS management is not supported on this platform")
+        }
+    }
+
+    #[cfg(windows)]
+    fn read_current_windows(&self) -> Result<Vec<InterfaceDns>> {
+        let script = "Get-DnsClientServerAddress | ForEach-Object { \
+            $a = ($_.ServerAddresses | Where-Object { $_ }) -join ','; \
+            if ($a) { \"$($_.InterfaceAlias)|$($_.AddressFamily)|$a\" } }";
+        let output = run_powershell(script)?;
+        let mut interfaces = Vec::new();
+        for line in output.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split('|');
+            let name = parts.next().unwrap_or_default().to_string();
+            let family = parts
+                .next()
+                .and_then(|value| value.trim().parse::<u8>().ok())
+                .unwrap_or(0);
+            let addresses = parts
+                .next()
+                .map(|value| {
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if name.is_empty() || addresses.is_empty() {
+                continue;
+            }
+            interfaces.push(InterfaceDns {
+                name,
+                family,
+                addresses,
+            });
+        }
+        Ok(interfaces)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_current_linux(&self) -> Result<Vec<InterfaceDns>> {
+        let connections = run_command("nmcli", &["-t", "-f", "NAME,TYPE", "con", "show", "--active"])?;
+        let mut interfaces = Vec::new();
+        for line in connections.lines() {
+            let mut parts = line.split(':');
+            let name = parts.next().unwrap_or_default().trim().to_string();
+            let kind = parts.next().unwrap_or_default().trim().to_string();
+            if name.is_empty() || kind != "802-11-wireless" && kind != "802-3-ethernet" && kind != "vpn" {
+                continue;
+            }
+            let details = run_command(
+                "nmcli",
+                &["-t", "-f", "ipv4.dns,ipv4.method,ipv6.dns,ipv6.method", "con", "show", &name],
+            )?;
+            let mut ipv4 = Vec::new();
+            let mut ipv6 = Vec::new();
+            for entry in details.lines() {
+                let mut fields = entry.split(':');
+                let key = fields.next().unwrap_or_default();
+                let value = fields.next().unwrap_or_default().trim().to_string();
+                if value.is_empty() {
+                    continue;
+                }
+                match key {
+                    "ipv4.dns" => ipv4.extend(value.split(',').map(str::to_string)),
+                    "ipv6.dns" => ipv6.extend(value.split(',').map(str::to_string)),
+                    _ => {}
+                }
+            }
+            if !ipv4.is_empty() {
+                interfaces.push(InterfaceDns {
+                    name: name.clone(),
+                    family: 4,
+                    addresses: ipv4,
+                });
+            }
+            if !ipv6.is_empty() {
+                interfaces.push(InterfaceDns {
+                    name,
+                    family: 6,
+                    addresses: ipv6,
+                });
+            }
+        }
+        Ok(interfaces)
+    }
+
+    /// Save the current settings and point the system at the local proxy.
+    pub fn apply(&self, bind: SocketAddr) -> Result<ApplyResult> {
+        if !self.has_privileges() {
+            bail!("administrator privileges are required to change system DNS");
+        }
+        let interfaces = self.read_current()?;
+        if interfaces.is_empty() {
+            bail!("no interface with configured DNS servers was found");
+        }
+        let snapshot = Snapshot {
+            version: SNAPSHOT_VERSION,
+            taken_at: now_secs(),
+            applied_address: bind.ip().to_string(),
+            interfaces: interfaces.clone(),
+        };
+        self.write_snapshot(&snapshot)?;
+
+        let mut result = ApplyResult {
+            changed: Vec::new(),
+            skipped: Vec::new(),
+        };
+        for interface in &interfaces {
+            let wants_v4 = bind.is_ipv4() || interface.family == 4;
+            let wants_v6 = bind.is_ipv6() || interface.family == 6;
+            if !wants_v4 && !wants_v6 {
+                result.skipped.push(interface.name.clone());
+                continue;
+            }
+            match self.apply_interface(interface, bind.ip()) {
+                Ok(()) => result.changed.push(interface.name.clone()),
+                Err(error) => {
+                    result.skipped.push(format!("{}: {error}", interface.name));
+                }
+            }
+        }
+        if result.changed.is_empty() {
+            self.clear_snapshot()?;
+            bail!("no interface could be switched to the local resolver");
+        }
+        self.log.info(format!(
+            "system DNS switched to {} on: {}",
+            bind,
+            result.changed.join(", ")
+        ));
+        Ok(result)
+    }
+
+    fn apply_interface(&self, interface: &InterfaceDns, address: std::net::IpAddr) -> Result<()> {
+        #[cfg(windows)]
+        {
+            run_powershell_command(&format!(
+                "Set-DnsClientServerAddress -InterfaceAlias '{}' -ServerAddresses '{}'",
+                interface.name.replace('\'', "''"),
+                address
+            ))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut args = vec!["con".to_string(), "mod".to_string(), interface.name.clone()];
+            if interface.family == 4 {
+                args.push("ipv4.dns".to_string());
+                args.push(address.to_string());
+                args.push("ipv4.ignore-auto-dns".to_string());
+                args.push("yes".to_string());
+            } else {
+                args.push("ipv6.dns".to_string());
+                args.push(address.to_string());
+                args.push("ipv6.ignore-auto-dns".to_string());
+                args.push("yes".to_string());
+            }
+            run_command("nmcli", &args.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
+            run_command(
+                "nmcli",
+                &["con", "up", &interface.name],
+            )?;
+            Ok(())
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = interface;
+            let _ = address;
+            bail!("system DNS management is not supported on this platform")
+        }
+    }
+
+    /// Restore the settings captured by the last `apply` call.
+    pub fn restore(&self) -> Result<ApplyResult> {
+        let snapshot = self.read_snapshot()?;
+        let mut result = ApplyResult {
+            changed: Vec::new(),
+            skipped: Vec::new(),
+        };
+        for interface in &snapshot.interfaces {
+            match self.restore_interface(interface) {
+                Ok(()) => result.changed.push(interface.name.clone()),
+                Err(error) => result.skipped.push(format!("{}: {error}", interface.name)),
+            }
+        }
+        self.clear_snapshot()?;
+        if !result.changed.is_empty() {
+            self.log
+                .info(format!("system DNS restored on: {}", result.changed.join(", ")));
+        }
+        Ok(result)
+    }
+
+    fn restore_interface(&self, interface: &InterfaceDns) -> Result<()> {
+        #[cfg(windows)]
+        {
+            if interface.addresses.is_empty() {
+                run_powershell_command(&format!(
+                    "Set-DnsClientServerAddress -InterfaceAlias '{}' -ResetServerAddresses",
+                    interface.name.replace('\'', "''")
+                ))
+            } else {
+                run_powershell_command(&format!(
+                    "Set-DnsClientServerAddress -InterfaceAlias '{}' -ServerAddresses '{}'",
+                    interface.name.replace('\'', "''"),
+                    interface.addresses.join(",")
+                ))
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let joined = interface.addresses.join(",");
+            let mut args = vec!["con".to_string(), "mod".to_string(), interface.name.clone()];
+            if interface.family == 4 {
+                args.push("ipv4.dns".to_string());
+                args.push(joined.clone());
+                args.push("ipv4.ignore-auto-dns".to_string());
+                args.push("no".to_string());
+            } else {
+                args.push("ipv6.dns".to_string());
+                args.push(joined);
+                args.push("ipv6.ignore-auto-dns".to_string());
+                args.push("no".to_string());
+            }
+            run_command("nmcli", &args.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
+            run_command("nmcli", &["con", "up", &interface.name])?;
+            Ok(())
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = interface;
+            bail!("system DNS management is not supported on this platform")
+        }
+    }
+
+    pub fn write_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
+        if let Some(parent) = self.state_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&self.state_file, toml::to_string_pretty(snapshot)?)
+            .context("cannot store the DNS snapshot")?;
+        Ok(())
+    }
+
+    pub fn read_snapshot(&self) -> Result<Snapshot> {
+        let raw = fs::read_to_string(&self.state_file)
+            .context("no DNS snapshot found; the system settings were not changed by Obscura")?;
+        let snapshot: Snapshot = toml::from_str(&raw)?;
+        if snapshot.version != SNAPSHOT_VERSION {
+            bail!("unsupported DNS snapshot version {}", snapshot.version);
+        }
+        Ok(snapshot)
+    }
+
+    pub fn has_snapshot(&self) -> bool {
+        self.state_file.exists()
+    }
+
+    pub fn clear_snapshot(&self) -> Result<()> {
+        if self.state_file.exists() {
+            fs::remove_file(&self.state_file)?;
+        }
+        Ok(())
+    }
+}
+
+/// Watchdog that restores the system DNS settings when the proxy dies.
+pub struct Watchdog {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Watchdog {
+    /// Start a background thread that probes the proxy and restores DNS on failure.
+    pub fn spawn(
+        system_dns: Arc<SystemDns>,
+        bind: SocketAddr,
+        interval: Duration,
+        failures_before_restore: u32,
+        log: Logger,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut consecutive_failures = 0u32;
+            while !thread_stop.load(Ordering::Relaxed) {
+                std::thread::sleep(interval);
+                if thread_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if probe_proxy(bind) {
+                    consecutive_failures = 0;
+                    continue;
+                }
+                consecutive_failures += 1;
+                log.warn(format!(
+                    "DNS proxy on {bind} did not answer ({consecutive_failures}/{failures_before_restore})"
+                ));
+                if consecutive_failures >= failures_before_restore {
+                    log.error("restoring system DNS after a proxy failure");
+                    if let Err(error) = system_dns.restore() {
+                        log.error(format!("restore failed: {error}"));
+                    }
+                    thread_stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Send a real DNS query to the proxy and require a well-formed reply.
+fn probe_proxy(bind: SocketAddr) -> bool {
+    let socket = match UdpSocket::bind("127.0.0.1:0") {
+        Ok(socket) => socket,
+        Err(_) => return false,
+    };
+    let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+    let query = dns::build_query(0x7c11, "obscura-probe.local", dns::TYPE_A);
+    if socket.send_to(&query, bind).is_err() {
+        return false;
+    }
+    let mut buffer = vec![0u8; 4096];
+    match socket.recv_from(&mut buffer) {
+        Ok((len, _)) => dns::parse(&buffer[..len]).is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(windows)]
+fn run_powershell(script: &str) -> Result<String> {
+    run_command("powershell", &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+}
+
+#[cfg(windows)]
+fn run_powershell_command(command: &str) -> Result<()> {
+    run_powershell(command)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_command(program: &str, args: &[&str]) -> Result<String> {
+    let output = Command::new(program)
+        .args(args)
+        .output()
+        .with_context(|| format!("cannot start {program}"))?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        bail!(
+            "{program} failed: {}",
+            if message.is_empty() {
+                output.status.to_string()
+            } else {
+                message
+            }
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn run_command(program: &str, args: &[&str]) -> Result<String> {
+    let output = Command::new(program)
+        .args(args)
+        .output()
+        .with_context(|| format!("cannot start {program}"))?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        bail!(
+            "{program} failed: {}",
+            if message.is_empty() {
+                output.status.to_string()
+            } else {
+                message
+            }
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[cfg(unix)]
+fn libc_geteuid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_roundtrips_through_toml() {
+        let snapshot = Snapshot {
+            version: SNAPSHOT_VERSION,
+            taken_at: 1_700_000_000,
+            applied_address: "127.0.0.1".to_string(),
+            interfaces: vec![InterfaceDns {
+                name: "Ethernet".to_string(),
+                family: 2,
+                addresses: vec!["192.168.1.1".to_string(), "8.8.8.8".to_string()],
+            }],
+        };
+        let text = toml::to_string_pretty(&snapshot).expect("serialize");
+        let parsed: Snapshot = toml::from_str(&text).expect("deserialize");
+        assert_eq!(parsed.interfaces.len(), 1);
+        assert_eq!(parsed.interfaces[0].addresses.len(), 2);
+    }
+
+    #[test]
+    fn probe_fails_without_a_listener() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert!(!probe_proxy(addr));
+    }
+
+    #[test]
+    fn state_file_helpers_work() {
+        let dir = std::env::temp_dir().join("obscura-sysdns-test");
+        let _ = fs::remove_dir_all(&dir);
+        let log = Logger::new(8);
+        let system = SystemDns::new(dir.join("snapshot.toml"), log);
+        assert!(!system.has_snapshot());
+        system
+            .write_snapshot(&Snapshot {
+                version: SNAPSHOT_VERSION,
+                taken_at: 1,
+                applied_address: "127.0.0.1".to_string(),
+                interfaces: Vec::new(),
+            })
+            .expect("write snapshot");
+        assert!(system.has_snapshot());
+        let loaded = system.read_snapshot().expect("read snapshot");
+        assert_eq!(loaded.applied_address, "127.0.0.1");
+        system.clear_snapshot().expect("clear");
+        assert!(!system.has_snapshot());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watchdog_stops_cleanly() {
+        let dir = std::env::temp_dir().join("obscura-watchdog-test");
+        let _ = fs::remove_dir_all(&dir);
+        let log = Logger::new(8);
+        let system = Arc::new(SystemDns::new(dir.join("snapshot.toml"), log.clone()));
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let mut watchdog = Watchdog::spawn(system, addr, Duration::from_millis(50), 2, log);
+        std::thread::sleep(Duration::from_millis(200));
+        watchdog.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
