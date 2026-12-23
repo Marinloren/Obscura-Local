@@ -46,26 +46,33 @@ impl CoreController {
         self.diagnostics.check_domain(domain, qtype).await
     }
 
-    /// Get the resolver pool for direct queries.
-    pub fn resolver(&self) -> Arc<ResolverPool> {
-        Arc::clone(&self.resolver)
-    }
-
     /// Get the diagnostics engine.
     pub fn diagnostics(&self) -> Arc<Diagnostics> {
         Arc::clone(&self.diagnostics)
     }
 
+    // The accessors below round out the coordinator API for GUI and automation
+    // integration. They are not wired into every CLI command yet, so they are
+    // reserved rather than dead.
+    #[allow(dead_code)]
+    /// Get the resolver pool for direct queries.
+    pub fn resolver(&self) -> Arc<ResolverPool> {
+        Arc::clone(&self.resolver)
+    }
+
+    #[allow(dead_code)]
     /// Get the system DNS manager.
     pub fn system_dns(&self) -> Arc<SystemDns> {
         Arc::clone(&self.system_dns)
     }
 
+    #[allow(dead_code)]
     /// Get the configuration.
     pub fn config(&self) -> Arc<Config> {
         Arc::clone(&self.config)
     }
 
+    #[allow(dead_code)]
     /// Get the logger.
     pub fn logger(&self) -> Logger {
         self.log.clone()

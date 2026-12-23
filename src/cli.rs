@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::Config;
-use crate::diagnostics::{Diagnostics, ProbeState};
+use crate::core::CoreController;
+use crate::diagnostics::ProbeState;
 use crate::dns;
 use crate::logging::Logger;
 use crate::resolver::ResolverPool;
@@ -58,6 +59,7 @@ pub enum DnsAction {
     Status,
     Enable,
     Disable,
+    Recover,
 }
 
 impl Command {
@@ -130,6 +132,7 @@ impl Command {
                     None | Some("status") => DnsAction::Status,
                     Some("enable") | Some("apply") => DnsAction::Enable,
                     Some("disable") | Some("restore") => DnsAction::Disable,
+                    Some("recover") => DnsAction::Recover,
                     Some(other) => bail!("unknown dns action '{other}'"),
                 };
                 Ok(Command::Dns { action, config })
@@ -177,6 +180,7 @@ fn print_help() {
   obscura-local dnssec <domain> [type]     проверить DNSSEC домена
   obscura-local resolvers                  состояние апстримов
   obscura-local dns status|enable|disable  управление системным DNS
+  obscura-local dns recover                восстановить DNS из снимка после сбоя
   obscura-local version | help
 
 Опции:
@@ -282,11 +286,11 @@ fn format_rdata(rtype: u16, data: &[u8]) -> String {
     }
 }
 
-async fn run_check(config: &Config, domain: &str) -> Result<()> {
-    let pool = build_pool(config)?;
-    let diagnostics = Diagnostics::new(pool, Duration::from_secs(4));
+async fn run_check(config: &Config, config_path: &Path, domain: &str) -> Result<()> {
+    let log = logger_for(config_path, None);
+    let core = CoreController::new(config.clone(), state_file(config_path), log)?;
     println!("== Диагностика DNS ==");
-    let report = diagnostics.check_domain(domain, dns::TYPE_A).await;
+    let report = core.check(domain, dns::TYPE_A).await;
     println!("Домен:        {}", report.name);
     println!("Вердикт:      {} — {}", report.verdict.label(), report.verdict.description());
     println!("Адреса:       {}", if report.addresses.is_empty() {
@@ -317,7 +321,7 @@ async fn run_check(config: &Config, domain: &str) -> Result<()> {
     }
     println!();
     println!("== Связность ==");
-    let connectivity = diagnostics.connectivity().await;
+    let connectivity = core.diagnostics().connectivity().await;
     for probe in connectivity.probes {
         let state = match probe.state {
             ProbeState::Ok => "OK",
@@ -333,13 +337,13 @@ async fn run_check(config: &Config, domain: &str) -> Result<()> {
 }
 
 fn check(domain: Option<&str>, config_path: Option<&Path>) -> Result<()> {
-    let (config, _) = load_config(config_path)?;
+    let (config, path) = load_config(config_path)?;
     let domain = domain.unwrap_or("example.com").to_string();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("cannot build the tokio runtime")?;
-    runtime.block_on(run_check(&config, &domain))
+    runtime.block_on(run_check(&config, &path, &domain))
 }
 
 async fn run_resolvers(config: &Config) -> Result<()> {
@@ -476,6 +480,33 @@ fn system_dns(action: DnsAction, config_path: Option<&Path>) -> Result<()> {
                 println!("Ничего не восстановлено: {}", result.skipped.join(", "));
             } else {
                 println!("Системный DNS восстановлен: {}", result.changed.join(", "));
+            }
+            Ok(())
+        }
+        DnsAction::Recover => {
+            if !manager.has_snapshot() {
+                println!("Снимок системных настроек отсутствует — восстанавливать нечего.");
+                return Ok(());
+            }
+            let snapshot = manager.read_snapshot()?;
+            let stale = manager.snapshot_is_stale()?;
+            if stale {
+                println!(
+                    "Найден устаревший снимок (адрес {}, прокси не отвечает). Восстанавливаю…",
+                    snapshot.applied_address
+                );
+            } else {
+                println!(
+                    "Восстанавливаю системный DNS из снимка (адрес {})…",
+                    snapshot.applied_address
+                );
+            }
+            let result = manager.restore()?;
+            if result.changed.is_empty() {
+                println!("Ничего не восстановлено: {}", result.skipped.join(", "));
+            } else {
+                println!("Системный DNS восстановлен: {}", result.changed.join(", "));
+                println!("Кэш DNS-резолвера сброшен.");
             }
             Ok(())
         }
@@ -638,6 +669,10 @@ mod tests {
         assert!(matches!(
             Command::parse(&args(&["dns"])).unwrap(),
             Command::Dns { action: DnsAction::Status, .. }
+        ));
+        assert!(matches!(
+            Command::parse(&args(&["dns", "recover"])).unwrap(),
+            Command::Dns { action: DnsAction::Recover, .. }
         ));
     }
 

@@ -780,16 +780,29 @@ impl ObscuraApp {
         ui.colored_label(
             egui::Color32::GRAY,
             "Кнопка «Применить» доступна только при запущенной службе: watchdog вернёт исходные \
-             настройки, если прокси перестанет отвечать. После аварии снимок можно восстановить \
-             вручную командой `obscura-local dns disable`.",
+             настройки, если прокси перестанет отвечать. После аварии снимок восстанавливается \
+             кнопкой «Восстановить» или командой `obscura-local dns recover`.",
         );
         if manager.has_snapshot() {
             if let Ok(snapshot) = manager.read_snapshot() {
-                ui.label(format!(
-                    "Активный снимок: адрес {}, интерфейсов: {}",
-                    snapshot.applied_address,
-                    snapshot.interfaces.len()
-                ));
+                let stale = manager.snapshot_is_stale().unwrap_or(false);
+                if stale {
+                    ui.colored_label(
+                        egui::Color32::LIGHT_RED,
+                        format!(
+                            "Устаревший снимок: адрес {}, интерфейсов: {}. Прокси не отвечает — \
+                             нажмите «Восстановить» или выполните `obscura-local dns recover`.",
+                            snapshot.applied_address,
+                            snapshot.interfaces.len()
+                        ),
+                    );
+                } else {
+                    ui.label(format!(
+                        "Активный снимок: адрес {}, интерфейсов: {}",
+                        snapshot.applied_address,
+                        snapshot.interfaces.len()
+                    ));
+                }
             }
         }
     }

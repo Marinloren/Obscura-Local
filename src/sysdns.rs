@@ -34,6 +34,10 @@ pub struct Snapshot {
     pub version: u32,
     pub taken_at: u64,
     pub applied_address: String,
+    /// Full `ip:port` the proxy was bound to. Used to detect whether the
+    /// snapshot belongs to a still-running instance. Empty in old snapshots.
+    #[serde(default)]
+    pub applied_bind: String,
     pub interfaces: Vec<InterfaceDns>,
 }
 
@@ -196,15 +200,45 @@ impl SystemDns {
         Ok(interfaces)
     }
 
+    /// Flush the operating system's DNS resolver cache so stale entries do not
+    /// keep answering after the DNS servers were switched. Best-effort: a
+    /// failure here must not abort an otherwise successful apply/restore.
+    pub fn flush_dns_cache(&self) -> Result<()> {
+        #[cfg(windows)]
+        {
+            run_command("ipconfig", &["/flushdns"])?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Prefer systemd-resolved; fall back to the legacy resolver tool.
+            if run_command_quiet("resolvectl", &["flush-caches"]).is_err() {
+                let _ = run_command_quiet("systemd-resolve", &["--flush-caches"]);
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            // No cache flush available; the OS cache expires on its own.
+        }
+        Ok(())
+    }
+
     /// Save the current settings and point the system at the local proxy.
     pub fn apply(&self, bind: SocketAddr) -> Result<ApplyResult> {
         if !self.has_privileges() {
             bail!("administrator privileges are required to change system DNS");
         }
         // A pre-existing snapshot means a previous run did not finish its
-        // cleanup. Never overwrite the only copy of the user's DNS settings.
+        // cleanup. If the proxy it points to is still alive, refuse to touch
+        // it. If that proxy is gone, the snapshot is stale (crashed run) and we
+        // restore it first so the system is not left pointing at a dead server.
         if self.has_snapshot() {
-            bail!("a DNS recovery snapshot already exists; restore it before applying new settings");
+            if self.snapshot_is_stale()? {
+                self.log
+                    .warn("found a stale DNS snapshot from a previous run; restoring it first");
+                self.restore()?;
+            } else {
+                bail!("a DNS recovery snapshot already exists and its proxy is still running; stop it or run 'obscura-local dns recover' first");
+            }
         }
         let interfaces = self.read_current()?;
         if interfaces.is_empty() {
@@ -214,6 +248,7 @@ impl SystemDns {
             version: SNAPSHOT_VERSION,
             taken_at: now_secs(),
             applied_address: bind.ip().to_string(),
+            applied_bind: bind.to_string(),
             interfaces: interfaces.clone(),
         };
         self.write_snapshot(&snapshot)?;
@@ -267,6 +302,11 @@ impl SystemDns {
             bind,
             result.changed.join(", ")
         ));
+        // Drop cached lookups so the change takes effect immediately.
+        if let Err(error) = self.flush_dns_cache() {
+            self.log
+                .warn(format!("DNS cache flush failed: {error}"));
+        }
         Ok(result)
     }
 
@@ -328,6 +368,11 @@ impl SystemDns {
         if !result.changed.is_empty() {
             self.log
                 .info(format!("system DNS restored on: {}", result.changed.join(", ")));
+        }
+        // Drop cached lookups so the restored servers are used immediately.
+        if let Err(error) = self.flush_dns_cache() {
+            self.log
+                .warn(format!("DNS cache flush failed: {error}"));
         }
         Ok(result)
     }
@@ -398,6 +443,24 @@ impl SystemDns {
 
     pub fn has_snapshot(&self) -> bool {
         self.state_file.exists()
+    }
+
+    /// True when an existing snapshot belongs to a proxy that is no longer
+    /// running, meaning a previous run crashed before it could restore.
+    ///
+    /// Old snapshots without a recorded bind address are treated as *not*
+    /// stale, so they are never auto-restored; the user must recover them
+    /// explicitly.
+    pub fn snapshot_is_stale(&self) -> Result<bool> {
+        let snapshot = self.read_snapshot()?;
+        if snapshot.applied_bind.is_empty() {
+            return Ok(false);
+        }
+        let bind: SocketAddr = match snapshot.applied_bind.parse() {
+            Ok(addr) => addr,
+            Err(_) => return Ok(false),
+        };
+        Ok(!probe_proxy(bind))
     }
 
     pub fn clear_snapshot(&self) -> Result<()> {
@@ -490,6 +553,7 @@ fn probe_proxy(bind: SocketAddr) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn parse_nm_bool(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "yes" | "true" | "1" => Some(true),
@@ -513,6 +577,20 @@ fn run_powershell(script: &str) -> Result<String> {
 #[cfg(windows)]
 fn run_powershell_command(command: &str) -> Result<()> {
     run_powershell(command)?;
+    Ok(())
+}
+
+/// Run a command, returning Ok(()) on success and an error otherwise, without
+/// capturing output. Used for best-effort operations like cache flushes.
+#[cfg(target_os = "linux")]
+fn run_command_quiet(program: &str, args: &[&str]) -> Result<()> {
+    let status = Command::new(program)
+        .args(args)
+        .status()
+        .with_context(|| format!("cannot start {program}"))?;
+    if !status.success() {
+        bail!("{program} exited with {status}");
+    }
     Ok(())
 }
 
@@ -574,6 +652,7 @@ mod tests {
             version: SNAPSHOT_VERSION,
             taken_at: 1_700_000_000,
             applied_address: "127.0.0.1".to_string(),
+            applied_bind: "127.0.0.1:5353".to_string(),
             interfaces: vec![InterfaceDns {
                 name: "Ethernet".to_string(),
                 family: 4,
@@ -586,8 +665,20 @@ mod tests {
         assert_eq!(parsed.interfaces.len(), 1);
         assert_eq!(parsed.interfaces[0].addresses.len(), 2);
         assert_eq!(parsed.interfaces[0].ignore_auto_dns, Some(true));
+        assert_eq!(parsed.applied_bind, "127.0.0.1:5353");
     }
 
+    #[test]
+    fn old_snapshot_without_bind_defaults_to_empty() {
+        // A snapshot written by an older version has no applied_bind field.
+        let raw = "\
+version = 1\ntaken_at = 1\napplied_address = \"127.0.0.1\"\n\
+[[interfaces]]\nname = \"Ethernet\"\nfamily = 4\naddresses = [\"8.8.8.8\"]\n";
+        let parsed: Snapshot = toml::from_str(raw).expect("deserialize old snapshot");
+        assert!(parsed.applied_bind.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn parses_networkmanager_boolean_values() {
         assert_eq!(parse_nm_bool("yes"), Some(true));
@@ -614,6 +705,7 @@ mod tests {
                 version: SNAPSHOT_VERSION,
                 taken_at: 1,
                 applied_address: "127.0.0.1".to_string(),
+                applied_bind: String::new(),
                 interfaces: Vec::new(),
             })
             .expect("write snapshot");
@@ -622,6 +714,41 @@ mod tests {
         assert_eq!(loaded.applied_address, "127.0.0.1");
         system.clear_snapshot().expect("clear");
         assert!(!system.has_snapshot());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_detection_treats_dead_proxy_as_stale() {
+        let dir = std::env::temp_dir().join("obscura-stale-test");
+        let _ = fs::remove_dir_all(&dir);
+        let log = Logger::new(8);
+        let system = SystemDns::new(dir.join("snapshot.toml"), log);
+
+        // No bind recorded (old snapshot): never auto-restored.
+        system
+            .write_snapshot(&Snapshot {
+                version: SNAPSHOT_VERSION,
+                taken_at: 1,
+                applied_address: "127.0.0.1".to_string(),
+                applied_bind: String::new(),
+                interfaces: Vec::new(),
+            })
+            .expect("write");
+        assert!(!system.snapshot_is_stale().expect("stale check"));
+
+        // Bind pointing at a dead port: considered stale.
+        system
+            .write_snapshot(&Snapshot {
+                version: SNAPSHOT_VERSION,
+                taken_at: 1,
+                applied_address: "127.0.0.1".to_string(),
+                applied_bind: "127.0.0.1:1".to_string(),
+                interfaces: Vec::new(),
+            })
+            .expect("write");
+        assert!(system.snapshot_is_stale().expect("stale check"));
+
+        system.clear_snapshot().expect("clear");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -108,6 +108,38 @@ pub struct ConnectivityReport {
     pub probes: Vec<Probe>,
 }
 
+/// Result of comparing resolver answers for sinkhole / filtering signals.
+///
+/// A single resolver returning a bogus address can be a misconfiguration, but
+/// when some resolvers answer with placeholders while others return real
+/// addresses, the disagreement is strong evidence of DNS-level filtering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SinkholeAnalysis {
+    /// Resolvers that returned only placeholder (bogus) addresses.
+    placeholder_only: usize,
+    /// Resolvers that returned at least one non-placeholder address.
+    with_real_addresses: usize,
+}
+
+fn analyze_sinkhole(reachable: &[&ResolverOutcome]) -> SinkholeAnalysis {
+    let mut placeholder_only = 0;
+    let mut with_real = 0;
+    for outcome in reachable {
+        if outcome.addresses.is_empty() {
+            continue;
+        }
+        if outcome.addresses.iter().all(|ip| is_placeholder(*ip)) {
+            placeholder_only += 1;
+        } else {
+            with_real += 1;
+        }
+    }
+    SinkholeAnalysis {
+        placeholder_only,
+        with_real_addresses: with_real,
+    }
+}
+
 /// Addresses that indicate a sinkhole or a placeholder answer.
 fn is_placeholder(ip: IpAddr) -> bool {
     match ip {
@@ -212,6 +244,7 @@ impl Diagnostics {
         report.addresses = all_addresses.clone();
 
         let placeholder = all_addresses.iter().any(|ip| is_placeholder(*ip));
+        let sinkhole = analyze_sinkhole(&reachable);
         let distinct_sets: Vec<&Vec<IpAddr>> = {
             let mut sets: Vec<&Vec<IpAddr>> = Vec::new();
             for outcome in &reachable {
@@ -238,6 +271,14 @@ impl Diagnostics {
                 "Имя не существует согласно ответам резолверов; это не доказывает блокировку."
                     .to_string(),
             );
+        } else if sinkhole.placeholder_only > 0 && sinkhole.with_real_addresses > 0 {
+            // Strongest sinkhole signal: independent resolvers disagree on
+            // whether the name resolves to a real address at all.
+            report.verdict = Verdict::SinkholeSuspected;
+            report.notes.push(format!(
+                "Конфликт ответов: {} резолвер(ов) вернули только служебные адреса, {} — реальные. Вероятна фильтрация на части резолверов.",
+                sinkhole.placeholder_only, sinkhole.with_real_addresses
+            ));
         } else if placeholder {
             report.verdict = Verdict::SinkholeSuspected;
             report.notes.push(format!(
@@ -437,5 +478,53 @@ mod tests {
     #[test]
     fn random_ids_are_non_zero() {
         assert_ne!(random_id(), 0);
+    }
+
+    fn outcome_with(addresses: &[&str]) -> ResolverOutcome {
+        ResolverOutcome {
+            endpoint: "test".to_string(),
+            rcode: 0,
+            addresses: addresses.iter().map(|ip| ip.parse().unwrap()).collect(),
+            latency_ms: 1,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn sinkhole_analysis_detects_disagreement() {
+        let bogus = outcome_with(&["0.0.0.0"]);
+        let real = outcome_with(&["93.184.216.34"]);
+        let reachable: Vec<&ResolverOutcome> = vec![&bogus, &real];
+        let analysis = analyze_sinkhole(&reachable);
+        assert_eq!(analysis.placeholder_only, 1);
+        assert_eq!(analysis.with_real_addresses, 1);
+    }
+
+    #[test]
+    fn sinkhole_analysis_all_placeholder() {
+        let bogus = outcome_with(&["127.0.0.1"]);
+        let reachable: Vec<&ResolverOutcome> = vec![&bogus];
+        let analysis = analyze_sinkhole(&reachable);
+        assert_eq!(analysis.placeholder_only, 1);
+        assert_eq!(analysis.with_real_addresses, 0);
+    }
+
+    #[test]
+    fn sinkhole_analysis_clean() {
+        let real = outcome_with(&["8.8.8.8", "93.184.216.34"]);
+        let reachable: Vec<&ResolverOutcome> = vec![&real];
+        let analysis = analyze_sinkhole(&reachable);
+        assert_eq!(analysis.placeholder_only, 0);
+        assert_eq!(analysis.with_real_addresses, 1);
+    }
+
+    #[test]
+    fn sinkhole_analysis_ignores_empty_answers() {
+        let empty = outcome_with(&[]);
+        let real = outcome_with(&["8.8.8.8"]);
+        let reachable: Vec<&ResolverOutcome> = vec![&empty, &real];
+        let analysis = analyze_sinkhole(&reachable);
+        assert_eq!(analysis.placeholder_only, 0);
+        assert_eq!(analysis.with_real_addresses, 1);
     }
 }
