@@ -112,19 +112,20 @@ pub struct ConnectivityReport {
 fn is_placeholder(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let octets = v4.octets();
             v4.is_unspecified()
                 || v4.is_loopback()
                 || v4.is_link_local()
-                || v4.octets()[0] == 0
-                || v4.octets()[0..2] == [192, 0]
-                || v4.octets()[0..2] == [198, 51]
-                || v4.octets()[0..2] == [203, 0]
+                || octets[0] == 0
+                // Documentation-only ranges, not whole /16 networks.
+                || octets[0..3] == [192, 0, 2]
+                || octets[0..3] == [198, 51, 100]
+                || octets[0..3] == [203, 0, 113]
         }
         IpAddr::V6(v6) => {
             let segments = v6.segments();
             v6.is_unspecified()
                 || v6.is_loopback()
-                || (segments[0] & 0xfe00) == 0xfc00
                 || (segments[0] == 0x2001 && segments[1] == 0x0db8)
         }
     }
@@ -366,16 +367,20 @@ impl Diagnostics {
         query: &[u8],
         target: &str,
     ) -> Result<Vec<u8>, String> {
-        let socket = tokio::net::UdpSocket::bind("0.0.0.0:0")
+        let addr: SocketAddr = target.parse().map_err(|e: std::net::AddrParseError| e.to_string())?;
+        let local_bind = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+        let socket = tokio::net::UdpSocket::bind(local_bind)
             .await
             .map_err(|e| e.to_string())?;
-        let addr: SocketAddr = target.parse().map_err(|e: std::net::AddrParseError| e.to_string())?;
-        socket.send_to(query, addr).await.map_err(|e| e.to_string())?;
+        // Filter unsolicited UDP datagrams from peers other than the probe target.
+        socket.connect(addr).await.map_err(|e| e.to_string())?;
+        socket.send(query).await.map_err(|e| e.to_string())?;
         let mut buffer = vec![0u8; 4096];
         let received = tokio::time::timeout(self.probe_timeout, socket.recv(&mut buffer))
             .await
             .map_err(|_| "таймаут".to_string())?
             .map_err(|e| e.to_string())?;
+        dns::validate_response(query, &buffer[..received]).map_err(|e| e.to_string())?;
         Ok(buffer[..received].to_vec())
     }
 
@@ -416,6 +421,9 @@ mod tests {
         assert!(is_placeholder("192.0.2.33".parse().unwrap()));
         assert!(is_placeholder("::1".parse().unwrap()));
         assert!(!is_placeholder("93.184.216.34".parse().unwrap()));
+        assert!(!is_placeholder("10.0.0.1".parse().unwrap()));
+        assert!(!is_placeholder("192.0.1.1".parse().unwrap()));
+        assert!(!is_placeholder("fc00::1".parse().unwrap()));
         assert!(!is_placeholder("8.8.8.8".parse().unwrap()));
     }
 

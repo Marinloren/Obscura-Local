@@ -20,6 +20,7 @@ pub struct Config {
     pub policy: PolicyConfig,
     pub resolver: ResolverConfig,
     pub system_dns: SystemDnsConfig,
+    pub dnssec: DnssecConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -63,6 +64,25 @@ pub struct SystemDnsConfig {
     pub restore_on_exit: bool,
     /// How often the watchdog verifies the proxy is still alive.
     pub watchdog_interval_seconds: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnssecConfig {
+    /// DNSSEC validation mode: `off`, `validate` or `upgrade`.
+    ///
+    /// `off` serves answers as received. `validate` rejects any answer that is
+    /// not provably authentic (Bogus -> SERVFAIL). `upgrade` validates signed
+    /// answers but passes unsigned ones through unchanged.
+    pub mode: String,
+}
+
+impl Default for DnssecConfig {
+    fn default() -> Self {
+        Self {
+            mode: "off".to_string(),
+        }
+    }
 }
 
 impl Default for ServerConfig {
@@ -114,6 +134,7 @@ impl Default for Config {
             policy: PolicyConfig::default(),
             resolver: ResolverConfig::default(),
             system_dns: SystemDnsConfig::default(),
+            dnssec: DnssecConfig::default(),
         }
     }
 }
@@ -214,6 +235,7 @@ impl Config {
         if self.system_dns.watchdog_interval_seconds == 0 {
             bail!("watchdog_interval_seconds must be greater than zero");
         }
+        crate::validation::DnssecMode::parse(&self.dnssec.mode)?;
         Ok(())
     }
 

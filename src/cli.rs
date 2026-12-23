@@ -32,6 +32,11 @@ pub enum Command {
     Resolvers {
         config: Option<PathBuf>,
     },
+    Dnssec {
+        domain: String,
+        qtype: String,
+        config: Option<PathBuf>,
+    },
     Dns {
         action: DnsAction,
         config: Option<PathBuf>,
@@ -111,6 +116,15 @@ impl Command {
                 config,
             }),
             Some("resolvers") => Ok(Command::Resolvers { config }),
+            Some("dnssec") => {
+                let domain = iter.next().context("usage: obscura-local dnssec <domain> [type]")?;
+                let qtype = iter.next().unwrap_or_else(|| "A".to_string());
+                Ok(Command::Dnssec {
+                    domain,
+                    qtype,
+                    config,
+                })
+            }
             Some("dns") => {
                 let action = match iter.next().as_deref() {
                     None | Some("status") => DnsAction::Status,
@@ -140,6 +154,11 @@ impl Command {
             Command::Resolve { name, qtype, config } => resolve(&name, &qtype, config.as_deref()),
             Command::Check { domain, config } => check(domain.as_deref(), config.as_deref()),
             Command::Resolvers { config } => resolvers(config.as_deref()),
+            Command::Dnssec {
+                domain,
+                qtype,
+                config,
+            } => dnssec(&domain, &qtype, config.as_deref()),
             Command::Dns { action, config } => system_dns(action, config.as_deref()),
         }
     }
@@ -155,6 +174,7 @@ fn print_help() {
   obscura-local serve [опции]              запустить DNS-сервис
   obscura-local resolve <name> [type]      разрешить имя через DoH/DoT
   obscura-local check [domain]             диагностика DNS и сети
+  obscura-local dnssec <domain> [type]     проверить DNSSEC домена
   obscura-local resolvers                  состояние апстримов
   obscura-local dns status|enable|disable  управление системным DNS
   obscura-local version | help
@@ -352,6 +372,43 @@ fn resolvers(config_path: Option<&Path>) -> Result<()> {
         .build()
         .context("cannot build the tokio runtime")?;
     runtime.block_on(run_resolvers(&config))
+}
+
+async fn run_dnssec(config: &Config, domain: &str, qtype: &str) -> Result<()> {
+    use crate::validation::{root_anchors, DnssecMode, ValidationStatus, Validator};
+
+    let qtype = qtype_from_str(qtype)?;
+    let pool = Arc::new(build_pool(config)?);
+    // The CLI always validates regardless of the configured service mode, so
+    // the command is useful even while the service runs with dnssec = "off".
+    let validator = Validator::new(Arc::clone(&pool), DnssecMode::Validate, root_anchors());
+
+    let query = dns::build_query(0x3c1d, domain, qtype);
+    let answer = pool.resolve(&query).await.map_err(|e| anyhow::anyhow!(e))?;
+    let message = dns::parse(&answer)?;
+
+    println!("; {} {}", domain, dns::type_name(qtype));
+    println!(";; status: rcode {}", message.header.rcode());
+
+    let (status, reason) = validator.validate(&query, &answer).await?;
+    let marker = match status {
+        ValidationStatus::Secure => "secure",
+        ValidationStatus::Insecure => "insecure (not signed)",
+        ValidationStatus::Bogus => "bogus (validation failed)",
+        ValidationStatus::Skipped => "skipped",
+    };
+    println!(";; dnssec: {} — {}", status.label(), marker);
+    println!(";; reason: {reason}");
+    Ok(())
+}
+
+fn dnssec(domain: &str, qtype: &str, config_path: Option<&Path>) -> Result<()> {
+    let (config, _) = load_config(config_path)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("cannot build the tokio runtime")?;
+    runtime.block_on(run_dnssec(&config, domain, qtype))
 }
 
 fn state_file(config_path: &Path) -> PathBuf {
@@ -582,6 +639,20 @@ mod tests {
             Command::parse(&args(&["dns"])).unwrap(),
             Command::Dns { action: DnsAction::Status, .. }
         ));
+    }
+
+    #[test]
+    fn parses_dnssec_command() {
+        match Command::parse(&args(&["dnssec", "example.com", "AAAA"])).unwrap() {
+            Command::Dnssec {
+                domain, qtype, ..
+            } => {
+                assert_eq!(domain, "example.com");
+                assert_eq!(qtype, "AAAA");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(Command::parse(&args(&["dnssec"])).is_err());
     }
 
     #[test]

@@ -24,6 +24,9 @@ pub struct InterfaceDns {
     pub name: String,
     pub family: u8,
     pub addresses: Vec<String>,
+    /// Original NetworkManager setting; absent on Windows and old snapshots.
+    #[serde(default)]
+    pub ignore_auto_dns: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -97,9 +100,12 @@ impl SystemDns {
 
     #[cfg(windows)]
     fn read_current_windows(&self) -> Result<Vec<InterfaceDns>> {
+        // PowerShell exposes AddressFamily as 2 (IPv4) and 23 (IPv6), not
+        // the IP version numbers used by this module. Normalize at the edge.
         let script = "Get-DnsClientServerAddress | ForEach-Object { \
             $a = ($_.ServerAddresses | Where-Object { $_ }) -join ','; \
-            if ($a) { \"$($_.InterfaceAlias)|$($_.AddressFamily)|$a\" } }";
+            if ($a) { $f = if ($_.AddressFamily -eq 2) { 4 } elseif ($_.AddressFamily -eq 23) { 6 } else { 0 }; \
+                if ($f -ne 0) { \"$($_.InterfaceAlias)|$f|$a\" } } }";
         let output = run_powershell(script)?;
         let mut interfaces = Vec::new();
         for line in output.lines() {
@@ -131,6 +137,7 @@ impl SystemDns {
                 name,
                 family,
                 addresses,
+                ignore_auto_dns: None,
             });
         }
         Ok(interfaces)
@@ -149,20 +156,23 @@ impl SystemDns {
             }
             let details = run_command(
                 "nmcli",
-                &["-t", "-f", "ipv4.dns,ipv4.method,ipv6.dns,ipv6.method", "con", "show", &name],
+                &["-t", "-f", "ipv4.dns,ipv4.method,ipv4.ignore-auto-dns,ipv6.dns,ipv6.method,ipv6.ignore-auto-dns", "con", "show", &name],
             )?;
             let mut ipv4 = Vec::new();
             let mut ipv6 = Vec::new();
+            let mut ipv4_ignore_auto_dns = None;
+            let mut ipv6_ignore_auto_dns = None;
             for entry in details.lines() {
-                let mut fields = entry.split(':');
-                let key = fields.next().unwrap_or_default();
-                let value = fields.next().unwrap_or_default().trim().to_string();
+                let (key, raw_value) = entry.split_once(':').unwrap_or((entry, ""));
+                let value = raw_value.trim().to_string();
                 if value.is_empty() {
                     continue;
                 }
                 match key {
                     "ipv4.dns" => ipv4.extend(value.split(',').map(str::to_string)),
                     "ipv6.dns" => ipv6.extend(value.split(',').map(str::to_string)),
+                    "ipv4.ignore-auto-dns" => ipv4_ignore_auto_dns = parse_nm_bool(&value),
+                    "ipv6.ignore-auto-dns" => ipv6_ignore_auto_dns = parse_nm_bool(&value),
                     _ => {}
                 }
             }
@@ -171,6 +181,7 @@ impl SystemDns {
                     name: name.clone(),
                     family: 4,
                     addresses: ipv4,
+                    ignore_auto_dns: ipv4_ignore_auto_dns,
                 });
             }
             if !ipv6.is_empty() {
@@ -178,6 +189,7 @@ impl SystemDns {
                     name,
                     family: 6,
                     addresses: ipv6,
+                    ignore_auto_dns: ipv6_ignore_auto_dns,
                 });
             }
         }
@@ -188,6 +200,11 @@ impl SystemDns {
     pub fn apply(&self, bind: SocketAddr) -> Result<ApplyResult> {
         if !self.has_privileges() {
             bail!("administrator privileges are required to change system DNS");
+        }
+        // A pre-existing snapshot means a previous run did not finish its
+        // cleanup. Never overwrite the only copy of the user's DNS settings.
+        if self.has_snapshot() {
+            bail!("a DNS recovery snapshot already exists; restore it before applying new settings");
         }
         let interfaces = self.read_current()?;
         if interfaces.is_empty() {
@@ -205,23 +222,45 @@ impl SystemDns {
             changed: Vec::new(),
             skipped: Vec::new(),
         };
+        let mut applied: Vec<InterfaceDns> = Vec::new();
         for interface in &interfaces {
-            let wants_v4 = bind.is_ipv4() || interface.family == 4;
-            let wants_v6 = bind.is_ipv6() || interface.family == 6;
-            if !wants_v4 && !wants_v6 {
-                result.skipped.push(interface.name.clone());
+            // The local resolver must be reachable in the same address family.
+            // Never install 127.0.0.1 as an IPv6 DNS server (or vice versa).
+            let family_matches = (bind.is_ipv4() && interface.family == 4)
+                || (bind.is_ipv6() && interface.family == 6);
+            if !family_matches {
+                result.skipped.push(format!(
+                    "{} (IPv{})", interface.name, interface.family
+                ));
                 continue;
             }
-            match self.apply_interface(interface, bind.ip()) {
-                Ok(()) => result.changed.push(interface.name.clone()),
-                Err(error) => {
-                    result.skipped.push(format!("{}: {error}", interface.name));
+            if let Err(error) = self.apply_interface(interface, bind.ip()) {
+                // Roll back every earlier change. Keep the snapshot if any
+                // rollback fails so recovery remains possible on next launch.
+                let mut rollback_errors = Vec::new();
+                // The failing command may have partially changed the current
+                // profile (e.g. nmcli modify succeeded but reconnect failed).
+                if let Err(rollback) = self.restore_interface(interface) {
+                    rollback_errors.push(format!("{} (IPv{}): {rollback}", interface.name, interface.family));
                 }
+                for original in applied.iter().rev() {
+                    if let Err(rollback) = self.restore_interface(original) {
+                        rollback_errors.push(format!("{} (IPv{}): {rollback}", original.name, original.family));
+                    }
+                }
+                if rollback_errors.is_empty() {
+                    self.clear_snapshot()?;
+                    bail!("failed to apply DNS on {}: {error}; previous changes rolled back", interface.name);
+                }
+                bail!("failed to apply DNS on {}: {error}; rollback incomplete: {}. Recovery snapshot retained at {}",
+                    interface.name, rollback_errors.join("; "), self.state_file.display());
             }
+            result.changed.push(format!("{} (IPv{})", interface.name, interface.family));
+            applied.push(interface.clone());
         }
         if result.changed.is_empty() {
             self.clear_snapshot()?;
-            bail!("no interface could be switched to the local resolver");
+            bail!("no interface compatible with local resolver address {bind} could be switched");
         }
         self.log.info(format!(
             "system DNS switched to {} on: {}",
@@ -282,6 +321,9 @@ impl SystemDns {
                 Err(error) => result.skipped.push(format!("{}: {error}", interface.name)),
             }
         }
+        if !result.skipped.is_empty() {
+            bail!("DNS restoration incomplete; snapshot retained for recovery: {}", result.skipped.join("; "));
+        }
         self.clear_snapshot()?;
         if !result.changed.is_empty() {
             self.log
@@ -314,12 +356,12 @@ impl SystemDns {
                 args.push("ipv4.dns".to_string());
                 args.push(joined.clone());
                 args.push("ipv4.ignore-auto-dns".to_string());
-                args.push("no".to_string());
+                args.push(if interface.ignore_auto_dns.unwrap_or(false) { "yes" } else { "no" }.to_string());
             } else {
                 args.push("ipv6.dns".to_string());
                 args.push(joined);
                 args.push("ipv6.ignore-auto-dns".to_string());
-                args.push("no".to_string());
+                args.push(if interface.ignore_auto_dns.unwrap_or(false) { "yes" } else { "no" }.to_string());
             }
             run_command("nmcli", &args.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
             run_command("nmcli", &["con", "up", &interface.name])?;
@@ -336,8 +378,11 @@ impl SystemDns {
         if let Some(parent) = self.state_file.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&self.state_file, toml::to_string_pretty(snapshot)?)
-            .context("cannot store the DNS snapshot")?;
+        let body = toml::to_string_pretty(snapshot)?;
+        let temp_file = self.state_file.with_extension("toml.tmp");
+        fs::write(&temp_file, body).context("cannot write temporary DNS snapshot")?;
+        fs::rename(&temp_file, &self.state_file)
+            .context("cannot atomically publish DNS snapshot")?;
         Ok(())
     }
 
@@ -382,6 +427,7 @@ impl Watchdog {
         let thread_stop = Arc::clone(&stop);
         let handle = std::thread::spawn(move || {
             let mut consecutive_failures = 0u32;
+            let failure_limit = failures_before_restore.max(1);
             while !thread_stop.load(Ordering::Relaxed) {
                 std::thread::sleep(interval);
                 if thread_stop.load(Ordering::Relaxed) {
@@ -393,9 +439,9 @@ impl Watchdog {
                 }
                 consecutive_failures += 1;
                 log.warn(format!(
-                    "DNS proxy on {bind} did not answer ({consecutive_failures}/{failures_before_restore})"
+                    "DNS proxy on {bind} did not answer ({consecutive_failures}/{failure_limit})"
                 ));
-                if consecutive_failures >= failures_before_restore {
+                if consecutive_failures >= failure_limit {
                     log.error("restoring system DNS after a proxy failure");
                     if let Err(error) = system_dns.restore() {
                         log.error(format!("restore failed: {error}"));
@@ -427,7 +473,8 @@ impl Drop for Watchdog {
 
 /// Send a real DNS query to the proxy and require a well-formed reply.
 fn probe_proxy(bind: SocketAddr) -> bool {
-    let socket = match UdpSocket::bind("127.0.0.1:0") {
+    let local_bind = if bind.is_ipv4() { "127.0.0.1:0" } else { "[::1]:0" };
+    let socket = match UdpSocket::bind(local_bind) {
         Ok(socket) => socket,
         Err(_) => return false,
     };
@@ -438,8 +485,16 @@ fn probe_proxy(bind: SocketAddr) -> bool {
     }
     let mut buffer = vec![0u8; 4096];
     match socket.recv_from(&mut buffer) {
-        Ok((len, _)) => dns::parse(&buffer[..len]).is_ok(),
+        Ok((len, _)) => dns::validate_response(&query, &buffer[..len]).is_ok(),
         Err(_) => false,
+    }
+}
+
+fn parse_nm_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" => Some(true),
+        "no" | "false" | "0" => Some(false),
+        _ => None,
     }
 }
 
@@ -521,14 +576,24 @@ mod tests {
             applied_address: "127.0.0.1".to_string(),
             interfaces: vec![InterfaceDns {
                 name: "Ethernet".to_string(),
-                family: 2,
+                family: 4,
                 addresses: vec!["192.168.1.1".to_string(), "8.8.8.8".to_string()],
+                ignore_auto_dns: Some(true),
             }],
         };
         let text = toml::to_string_pretty(&snapshot).expect("serialize");
         let parsed: Snapshot = toml::from_str(&text).expect("deserialize");
         assert_eq!(parsed.interfaces.len(), 1);
         assert_eq!(parsed.interfaces[0].addresses.len(), 2);
+        assert_eq!(parsed.interfaces[0].ignore_auto_dns, Some(true));
+    }
+
+    #[test]
+    fn parses_networkmanager_boolean_values() {
+        assert_eq!(parse_nm_bool("yes"), Some(true));
+        assert_eq!(parse_nm_bool("no"), Some(false));
+        assert_eq!(parse_nm_bool("true"), Some(true));
+        assert_eq!(parse_nm_bool("unexpected"), None);
     }
 
     #[test]

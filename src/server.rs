@@ -5,6 +5,7 @@ use crate::config::Config;
 use crate::dns;
 use crate::logging::Logger;
 use crate::resolver::ResolverPool;
+use crate::validation;
 use anyhow::Result;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,6 +34,9 @@ pub struct Metrics {
     pub active: AtomicU64,
     pub cache_entries: AtomicU64,
     pub cache_evictions: AtomicU64,
+    pub dnssec_secure: AtomicU64,
+    pub dnssec_bogus: AtomicU64,
+    pub dnssec_insecure: AtomicU64,
     started_unix: AtomicU64,
 }
 
@@ -63,6 +67,9 @@ impl Metrics {
             active: self.active.load(Ordering::Relaxed),
             cache_entries: self.cache_entries.load(Ordering::Relaxed),
             cache_evictions: self.cache_evictions.load(Ordering::Relaxed),
+            dnssec_secure: self.dnssec_secure.load(Ordering::Relaxed),
+            dnssec_bogus: self.dnssec_bogus.load(Ordering::Relaxed),
+            dnssec_insecure: self.dnssec_insecure.load(Ordering::Relaxed),
             uptime_seconds: (started > 0).then(|| now.saturating_sub(started)),
         }
     }
@@ -81,6 +88,13 @@ pub struct MetricsSnapshot {
     pub active: u64,
     pub cache_entries: u64,
     pub cache_evictions: u64,
+    // DNSSEC outcome counters, surfaced for the GUI/dashboard.
+    #[allow(dead_code)]
+    pub dnssec_secure: u64,
+    #[allow(dead_code)]
+    pub dnssec_bogus: u64,
+    #[allow(dead_code)]
+    pub dnssec_insecure: u64,
     pub uptime_seconds: Option<u64>,
 }
 
@@ -104,6 +118,7 @@ struct Service {
     log: Logger,
     permits: Arc<Semaphore>,
     log_queries: bool,
+    validator: Arc<validation::Validator>,
 }
 
 impl Service {
@@ -142,6 +157,32 @@ impl Service {
 
         match self.resolver.resolve(&query).await {
             Ok(answer) => {
+                // DNSSEC: reject answers that fail validation when the policy
+                // requires authenticity. Validation errors are logged but do
+                // not block the answer.
+                match self.validator.validate(&query, &answer).await {
+                    Ok((validation::ValidationStatus::Secure, _)) => {
+                        self.metrics.dnssec_secure.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok((validation::ValidationStatus::Insecure, _)) => {
+                        self.metrics.dnssec_insecure.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok((validation::ValidationStatus::Bogus, reason)) => {
+                        self.metrics.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
+                        if self.validator.mode() == validation::DnssecMode::Validate {
+                            self.log
+                                .warn(format!("DNSSEC validation failed, returning SERVFAIL: {reason}"));
+                            return dns::servfail(&query);
+                        }
+                        self.log
+                            .warn(format!("DNSSEC validation failed (upgrade mode): {reason}"));
+                    }
+                    Ok((validation::ValidationStatus::Skipped, _)) => {}
+                    Err(error) => {
+                        self.log
+                            .warn(format!("DNSSEC validation error: {error}"));
+                    }
+                }
                 let parsed = dns::parse(&answer).ok();
                 let rcode = parsed.as_ref().map(|m| m.header.rcode()).unwrap_or(0);
                 let negative = matches!(rcode, 3 | 5);
@@ -177,7 +218,22 @@ impl Service {
                     .upstream_errors
                     .fetch_add(1, Ordering::Relaxed);
                 self.log.warn(format!("upstream failure: {error}"));
-                dns::servfail(&query)
+                // Every upstream failed. If a recently-expired answer is still
+                // cached, serve it so the client keeps working while offline.
+                let stale = {
+                    let mut cache = self.cache.lock().await;
+                    cache.get_stale(&key, Instant::now())
+                };
+                match stale {
+                    Some(mut answer) => {
+                        self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+                        dns::patch_id(&mut answer, &query);
+                        self.log
+                            .warn("serving stale cached answer because upstreams are unreachable");
+                        answer
+                    }
+                    None => dns::servfail(&query),
+                }
             }
         }
     }
@@ -201,12 +257,22 @@ pub async fn run(
         config.max_backoff(),
         !config.policy.strict,
     )?);
-    let cache = Arc::new(Mutex::new(Cache::new(
+    let mut cache = Cache::new(
         config.server.max_cache_entries,
         config.cache_ttl(),
         config.negative_ttl(),
-    )));
+    );
+    // Keep expired answers available for a while so the proxy can keep serving
+    // from cache when every upstream is unreachable (for example, offline).
+    cache.set_stale_grace(Duration::from_secs(300));
+    let cache = Arc::new(Mutex::new(cache));
     metrics.mark_started();
+    let dnssec_mode = validation::DnssecMode::parse(&config.dnssec.mode)?;
+    let validator = Arc::new(validation::Validator::new(
+        resolver.clone(),
+        dnssec_mode,
+        validation::root_anchors(),
+    ));
     let service = Service {
         resolver,
         cache,
@@ -214,6 +280,7 @@ pub async fn run(
         log: log.clone(),
         permits: Arc::new(Semaphore::new(config.server.max_parallel.max(1))),
         log_queries: config.server.log_queries,
+        validator,
     };
 
     let udp = if config.server.udp_enabled {
@@ -278,11 +345,17 @@ pub async fn run(
                 if let Some((socket, len, peer)) = received {
                     let query = buffer[..len].to_vec();
                     let service = service.clone();
+                    let permit = match Arc::clone(&service.permits).try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            service.metrics.refused.fetch_add(1, Ordering::Relaxed);
+                            let response = dns::refused(&query);
+                            let _ = socket.send_to(&response, peer).await;
+                            continue;
+                        }
+                    };
                     tokio::spawn(async move {
-                        let _permit = match Arc::clone(&service.permits).acquire_owned().await {
-                            Ok(permit) => permit,
-                            Err(_) => return,
-                        };
+                        let _permit = permit;
                         service.metrics.active.fetch_add(1, Ordering::Relaxed);
                         service.metrics.udp.fetch_add(1, Ordering::Relaxed);
                         let answer = service.handle(query).await;
@@ -296,11 +369,16 @@ pub async fn run(
             accepted = accept_connection(tcp.as_ref()) => {
                 if let Some((stream, peer)) = accepted {
                     let service = service.clone();
+                    let permit = match Arc::clone(&service.permits).try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            service.metrics.refused.fetch_add(1, Ordering::Relaxed);
+                            drop(stream);
+                            continue;
+                        }
+                    };
                     tokio::spawn(async move {
-                        let _permit = match Arc::clone(&service.permits).acquire_owned().await {
-                            Ok(permit) => permit,
-                            Err(_) => return,
-                        };
+                        let _permit = permit;
                         service.metrics.active.fetch_add(1, Ordering::Relaxed);
                         service.metrics.tcp.fetch_add(1, Ordering::Relaxed);
                         if let Err(error) = serve_connection(stream, &service).await {

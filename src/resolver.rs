@@ -104,6 +104,8 @@ struct EndpointState {
     errors: u64,
     consecutive_failures: u32,
     last_latency_ms: Option<u64>,
+    /// Exponentially smoothed latency, used to rank otherwise-equal endpoints.
+    smooth_latency_ms: Option<u64>,
     backoff_until: Option<Instant>,
     last_error: Option<String>,
 }
@@ -115,6 +117,7 @@ impl EndpointState {
             errors: 0,
             consecutive_failures: 0,
             last_latency_ms: None,
+            smooth_latency_ms: None,
             backoff_until: None,
             last_error: None,
         }
@@ -125,7 +128,14 @@ impl EndpointState {
         self.consecutive_failures = 0;
         self.backoff_until = None;
         self.last_error = None;
-        self.last_latency_ms = Some(latency.as_millis() as u64);
+        let millis = latency.as_millis() as u64;
+        self.last_latency_ms = Some(millis);
+        // EMA with alpha = 1/4: reacts to changes without jumping on a single
+        // outlier sample.
+        self.smooth_latency_ms = Some(match self.smooth_latency_ms {
+            Some(previous) => (previous * 3 + millis) / 4,
+            None => millis,
+        });
     }
 
     fn register_failure(&mut self, error: String, max_backoff: Duration) {
@@ -223,7 +233,7 @@ impl ResolverPool {
     /// Resolve a query, trying endpoints in health order.
     pub async fn resolve(&self, query: &[u8]) -> std::result::Result<Vec<u8>, ResolveError> {
         let mut attempts = Vec::new();
-        for (index, state) in self.ordered_states().await.into_iter().enumerate() {
+        for (index, state) in self.ordered_states().await {
             let upstream = &self.upstreams[index];
             let started = Instant::now();
             let result = self.exchange(upstream, query).await;
@@ -309,21 +319,43 @@ impl ResolverPool {
         }
     }
 
-    /// Endpoints ordered by remaining backoff, then by failure count.
-    async fn ordered_states(&self) -> Vec<Arc<Mutex<EndpointState>>> {
-        let mut indexed: Vec<(usize, u64, u32)> = Vec::new();
+    /// Endpoints ordered by remaining backoff, then by consecutive failures,
+    /// then by smoothed latency. Endpoints in backoff are deprioritized but
+    /// remain reachable as a last resort, so a total upstream outage still
+    /// returns an answer attempt rather than an immediate failure.
+    async fn ordered_states(&self) -> Vec<(usize, Arc<Mutex<EndpointState>>)> {
+        let mut indexed: Vec<(usize, u64, u32, u64)> = Vec::new();
         for (index, state) in self.states.iter().enumerate() {
             let guard = state.lock().await;
-            indexed.push((index, guard.backoff_remaining(), guard.consecutive_failures));
+            let latency = guard.smooth_latency_ms.unwrap_or(u64::MAX);
+            indexed.push((
+                index,
+                guard.backoff_remaining(),
+                guard.consecutive_failures,
+                latency,
+            ));
         }
-        indexed.sort_by_key(|(_, backoff, failures)| (*backoff, *failures));
+        indexed.sort_by_key(|(_, backoff, failures, latency)| (*backoff, *failures, *latency));
         indexed
             .into_iter()
-            .map(|(index, _, _)| self.states[index].clone())
+            .map(|(index, _, _, _)| (index, self.states[index].clone()))
             .collect()
     }
 
     async fn exchange(
+        &self,
+        upstream: &Upstream,
+        query: &[u8],
+    ) -> std::result::Result<Vec<u8>, String> {
+        // Apply one deadline to every transport. reqwest has its own timeout,
+        // but raw TCP/TLS (DoT) must not be allowed to hang indefinitely.
+        match tokio::time::timeout(self.timeout, self.exchange_inner(upstream, query)).await {
+            Ok(result) => result,
+            Err(_) => Err(format!("upstream request timed out after {} ms", self.timeout.as_millis())),
+        }
+    }
+
+    async fn exchange_inner(
         &self,
         upstream: &Upstream,
         query: &[u8],
@@ -403,15 +435,16 @@ impl ResolverPool {
         addr: SocketAddr,
         query: &[u8],
     ) -> std::result::Result<Vec<u8>, String> {
-        let socket = tokio::net::UdpSocket::bind("0.0.0.0:0")
+        let bind_addr = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+        let socket = tokio::net::UdpSocket::bind(bind_addr)
             .await
             .map_err(|e| e.to_string())?;
-        socket.send_to(query, addr).await.map_err(|e| e.to_string())?;
+        // Connect the UDP socket so the OS accepts datagrams only from the
+        // configured resolver. recv() on an unconnected socket accepts any peer.
+        socket.connect(addr).await.map_err(|e| e.to_string())?;
+        socket.send(query).await.map_err(|e| e.to_string())?;
         let mut buffer = vec![0u8; 4096];
-        let received = tokio::time::timeout(self.timeout, socket.recv(&mut buffer))
-            .await
-            .map_err(|_| "timeout".to_string())?
-            .map_err(|e| e.to_string())?;
+        let received = socket.recv(&mut buffer).await.map_err(|e| e.to_string())?;
         validate_upstream_response(query, &buffer[..received])
     }
 }
@@ -506,6 +539,26 @@ mod tests {
         .is_err());
     }
 
+    #[tokio::test]
+    async fn ordered_states_preserves_the_matching_upstream_index() {
+        let pool = ResolverPool::new(
+            vec![
+                "https://one.example/dns-query".to_string(),
+                "https://two.example/dns-query".to_string(),
+            ],
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+            false,
+        )
+        .unwrap();
+        {
+            let mut first = pool.states[0].lock().await;
+            first.register_failure("test failure".to_string(), Duration::from_secs(30));
+        }
+        let ordered = pool.ordered_states().await;
+        assert_eq!(ordered.iter().map(|(index, _)| *index).collect::<Vec<_>>(), vec![1, 0]);
+    }
+
     #[test]
     fn backoff_grows_and_is_capped() {
         let mut state = EndpointState::new();
@@ -520,6 +573,16 @@ mod tests {
         assert_eq!(state.consecutive_failures, 0);
         assert_eq!(state.backoff_remaining(), 0);
         assert_eq!(state.last_latency_ms, Some(10));
+    }
+
+    #[test]
+    fn smooth_latency_uses_ema() {
+        let mut state = EndpointState::new();
+        state.register_success(Duration::from_millis(100));
+        assert_eq!(state.smooth_latency_ms, Some(100));
+        // alpha = 1/4: (100 * 3 + 200) / 4 = 125
+        state.register_success(Duration::from_millis(200));
+        assert_eq!(state.smooth_latency_ms, Some(125));
     }
 
     #[tokio::test]

@@ -200,7 +200,52 @@ pub fn validate_response(query: &[u8], response: &[u8]) -> Result<()> {
     {
         bail!("response question does not match the query");
     }
+    validate_answer_names(&expected.name, &answer)?;
     Ok(())
+}
+
+/// Reject answers whose records belong to names unrelated to the query.
+///
+/// A legitimate answer either repeats the queried name or follows its CNAME
+/// chain. A record owned by some other name is a sign of a forged or confused
+/// response and is rejected.
+fn validate_answer_names(query_name: &str, answer: &Message) -> Result<()> {
+    if answer.answers.is_empty() {
+        return Ok(());
+    }
+    // Collect the set of names the answer may legitimately use: the queried
+    // name plus every CNAME target reachable from it within the answer.
+    let mut allowed: Vec<String> = vec![query_name.to_ascii_lowercase()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for record in &answer.answers {
+            if record.rtype == TYPE_CNAME {
+                if let Some(target) = decode_cname_target(&record.data) {
+                    let target = target.to_ascii_lowercase();
+                    let owner = record.name.to_ascii_lowercase();
+                    if allowed.contains(&owner) && !allowed.contains(&target) {
+                        allowed.push(target);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    for record in &answer.answers {
+        let owner = record.name.to_ascii_lowercase();
+        if !allowed.contains(&owner) {
+            bail!("answer record for unrelated name '{}'", record.name);
+        }
+    }
+    Ok(())
+}
+
+/// Decode a single domain name from CNAME rdata.
+fn decode_cname_target(data: &[u8]) -> Option<String> {
+    let mut reader = Reader::new(data);
+    reader.position = 0;
+    reader.name().ok()
 }
 
 /// Build a SERVFAIL reply that echoes the original query.
@@ -314,13 +359,15 @@ fn parse_soa_minimum(data: &[u8]) -> Option<u32> {
         .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-struct Reader<'a> {
+/// A bounded cursor over DNS wire data. Shared with the DNSSEC validator so
+/// it can decode names embedded inside RRSIG and CNAME rdata.
+pub struct Reader<'a> {
     buf: &'a [u8],
-    position: usize,
+    pub position: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
+    pub fn new(buf: &'a [u8]) -> Self {
         Self { buf, position: 0 }
     }
 
@@ -360,7 +407,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Decode a domain name, following compression pointers with a hop limit.
-    fn name(&mut self) -> Result<String> {
+    pub fn name(&mut self) -> Result<String> {
         let mut labels: Vec<String> = Vec::new();
         let mut hops = 0usize;
         let mut position = self.position;
@@ -528,6 +575,35 @@ mod tests {
         let mut not_a_response = response(0x1234, 0, 1);
         not_a_response[2] &= 0x7f;
         assert!(validate_response(&query, &not_a_response).is_err());
+    }
+
+    #[test]
+    fn rejects_answer_for_unrelated_name() {
+        // Build a response whose answer record is owned by a different name.
+        let mut packet = vec![0u8; 12];
+        packet[4] = 0;
+        packet[5] = 1;
+        packet.extend_from_slice(&encode_name("example.com"));
+        packet.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // qtype A, qclass IN
+        // Answer section: one record owned by "evil.com".
+        packet[2] = 0x80;
+        packet[3] = 0x80;
+        packet[6] = 0;
+        packet[7] = 1;
+        packet.extend_from_slice(&encode_name("evil.com"));
+        packet.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04]);
+        packet.extend_from_slice(&[1, 2, 3, 4]);
+
+        let query = {
+            let mut q = vec![0u8; 12];
+            q[4] = 0;
+            q[5] = 1;
+            q.extend_from_slice(&encode_name("example.com"));
+            q.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+            q
+        };
+        let error = validate_response(&query, &packet).unwrap_err();
+        assert!(error.to_string().contains("unrelated name"), "{error}");
     }
 
     #[test]

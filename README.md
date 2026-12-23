@@ -17,6 +17,9 @@ DoH/DoT шифруют только участок «клиент → резол
   «меньше backoff → выше приоритет».
 - Кэш с per-RR TTL, отрицательным кэшированием (SOA minimum, потолок 3600 с) и LRU-вытеснением.
 - Ограниченная конкурентность запросов (семафор).
+- DNSSEC-валидация по цепочке доверия до корневых trust anchors (режимы
+  `off` / `validate` / `upgrade`): проверка RRSIG по DNSKEY и обход DS-записей
+  до корня. В режиме `validate` неподписанный или неверный ответ отклоняется.
 - Диагностика: `DNS_OK`, `NXDOMAIN`, `SINKHOLE_SUSPECTED`, `RESOLVER_UNREACHABLE`,
   `FILTERING_SUSPECTED`, `INCONCLUSIVE`; проба TCP/443 к разрешённым адресам
   для разделения блокировки по DNS и по IP; проверка открытого порта 53
@@ -48,6 +51,7 @@ obscura-local serve               # DNS-сервис (адрес из конфи
 obscura-local serve -b 127.0.0.1:5353 --log-file obscura.log
 obscura-local resolve example.com A
 obscura-local check example.com   # диагностика домена и сети
+obscura-local dnssec example.com  # проверка DNSSEC домена
 obscura-local resolvers           # состояние апстримов
 obscura-local dns status|enable|disable
 obscura-local version
@@ -81,7 +85,8 @@ DNS-запросом и откатывает настройки после се�
 - Это не VPN: внешнего сетевого маршрута программа не создаёт.
 - Блокировка по IP или SNI остаётся блокировкой: правильный DNS-ответ не
   гарантирует соединение.
-- DNSSEC локально не проверяется.
+- DNSSEC проверяется только в явном режиме (`[dnssec] mode`); по умолчанию
+  выключен, так как валидация добавляет задержку и дополнительные запросы.
 - Приложения, которые сами используют свой DoH/DoT, проходят мимо прокси.
 - Брандмауэр от утечек DNS не настраивается; проверка открытого порта 53
   только показывает риск.

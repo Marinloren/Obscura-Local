@@ -1,6 +1,7 @@
 mod cache;
 mod cli;
 mod config;
+mod core;
 mod diagnostics;
 mod dns;
 mod gui;
@@ -8,6 +9,7 @@ mod logging;
 mod resolver;
 mod server;
 mod sysdns;
+mod validation;
 
 use std::process::ExitCode;
 

@@ -16,15 +16,21 @@ pub struct Stats {
     pub misses: u64,
     pub evictions: u64,
     pub expired: u64,
+    pub stale_hits: u64,
 }
 
 /// Least-recently-used cache. Capacity and lifetimes are enforced by the proxy.
+///
+/// Expired entries are retained for a short grace window so the proxy can keep
+/// answering from cache when every upstream is unreachable (for example, while
+/// the machine is offline). `get_stale` serves those entries on demand.
 #[derive(Debug)]
 pub struct Cache {
     entries: HashMap<Vec<u8>, Entry>,
     max_entries: usize,
     max_ttl: Duration,
     negative_ttl: Duration,
+    stale_grace: Duration,
     clock: u64,
     stats: Stats,
 }
@@ -36,9 +42,15 @@ impl Cache {
             max_entries: max_entries.max(1),
             max_ttl,
             negative_ttl,
+            stale_grace: Duration::ZERO,
             clock: 0,
             stats: Stats::default(),
         }
+    }
+
+    /// Allow expired entries to be served for up to `grace` after expiry.
+    pub fn set_stale_grace(&mut self, grace: Duration) {
+        self.stale_grace = grace;
     }
 
     pub fn len(&self) -> usize {
@@ -74,6 +86,34 @@ impl Cache {
         }
     }
 
+    /// Return a stored response even if it has expired, as long as it is still
+    /// within the stale grace window. Used when every upstream fails so the
+    /// proxy can keep answering from cache while offline.
+    pub fn get_stale(&mut self, key: &[u8], now: Instant) -> Option<Vec<u8>> {
+        match self.entries.get(key) {
+            Some(entry) if entry.expires <= now && now.duration_since(entry.expires) <= self.stale_grace => {
+                self.clock += 1;
+                let mut updated = entry.clone();
+                updated.last_used = self.clock;
+                let packet = updated.packet.clone();
+                self.entries.insert(key.to_vec(), updated);
+                self.stats.stale_hits += 1;
+                Some(packet)
+            }
+            // A fresh entry is also acceptable to serve as a fallback.
+            Some(entry) if entry.expires > now => {
+                self.clock += 1;
+                let mut updated = entry.clone();
+                updated.last_used = self.clock;
+                let packet = updated.packet.clone();
+                self.entries.insert(key.to_vec(), updated);
+                self.stats.stale_hits += 1;
+                Some(packet)
+            }
+            _ => None,
+        }
+    }
+
     /// Store a response using the TTL advertised by the upstream resolver.
     ///
     /// `ttl` is clamped to the configured ceiling; negative answers use the
@@ -104,9 +144,11 @@ impl Cache {
         self.evict_if_needed();
     }
 
-    /// Drop entries whose lifetime has elapsed.
+    /// Drop entries whose lifetime and stale grace window have both elapsed.
     pub fn prune(&mut self, now: Instant) {
-        self.entries.retain(|_, entry| entry.expires > now);
+        let grace = self.stale_grace;
+        self.entries
+            .retain(|_, entry| entry.expires + grace > now);
     }
 
     fn evict_if_needed(&mut self) {
@@ -193,7 +235,41 @@ mod tests {
     #[test]
     fn zero_ttl_is_not_cached() {
         let mut cache = Cache::new(4, Duration::from_secs(60), Duration::from_secs(30));
-        cache.insert(b"a".to_vec(), entry(b"1"), None, false);
+        cache.insert(b"a".to_vec(), entry(b"v"), None, false);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn serves_stale_entry_within_grace() {
+        let mut cache = Cache::new(4, Duration::from_secs(60), Duration::from_secs(30));
+        cache.set_stale_grace(Duration::from_secs(120));
+        cache.insert(b"k".to_vec(), entry(b"v"), Some(1), false);
+        // Past the entry TTL but inside the grace window.
+        let later = Instant::now() + Duration::from_secs(30);
+        assert_eq!(cache.get_stale(b"k", later).as_deref(), Some(&b"v"[..]));
+        assert_eq!(cache.stats().stale_hits, 1);
+    }
+
+    #[test]
+    fn stale_entry_beyond_grace_is_not_served() {
+        let mut cache = Cache::new(4, Duration::from_secs(60), Duration::from_secs(30));
+        cache.set_stale_grace(Duration::from_secs(10));
+        cache.insert(b"k".to_vec(), entry(b"v"), Some(1), false);
+        let far_future = Instant::now() + Duration::from_secs(60);
+        assert!(cache.get_stale(b"k", far_future).is_none());
+    }
+
+    #[test]
+    fn prune_keeps_entries_within_grace() {
+        let mut cache = Cache::new(4, Duration::from_secs(60), Duration::from_secs(30));
+        cache.set_stale_grace(Duration::from_secs(30));
+        cache.insert(b"k".to_vec(), entry(b"v"), Some(1), false);
+        let now = Instant::now();
+        // Expired but within grace: kept.
+        cache.prune(now + Duration::from_secs(20));
+        assert_eq!(cache.len(), 1);
+        // Beyond grace: dropped.
+        cache.prune(now + Duration::from_secs(40));
         assert_eq!(cache.len(), 0);
     }
 }
