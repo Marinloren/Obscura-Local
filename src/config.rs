@@ -21,6 +21,7 @@ pub struct Config {
     pub resolver: ResolverConfig,
     pub system_dns: SystemDnsConfig,
     pub dnssec: DnssecConfig,
+    pub dpi: DpiConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -85,6 +86,52 @@ impl Default for DnssecConfig {
     }
 }
 
+/// Local DPI circumvention settings.
+///
+/// The engine desynchronises the TLS ClientHello from DPI middleboxes by
+/// splitting or disguising packets. It is local-only: it cannot bypass
+/// IP-based blocking and requires administrator privileges on Windows.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DpiConfig {
+    /// Start the engine automatically when the proxy starts.
+    pub enabled: bool,
+    /// `auto` probes strategies and keeps the first working one; `manual`
+    /// uses the configured strategy as-is.
+    pub mode: String,
+    /// Strategy: `auto`, `split`, `fake`, `none`, optionally with a parameter
+    /// (`split:64`, `fake:2`).
+    pub strategy: String,
+    /// Destination ports to inspect (443 and 80 by default).
+    pub ports: Vec<u16>,
+    /// Only modify ClientHello packets whose SNI matches one of these hosts.
+    /// Empty means every host.
+    pub hosts: Vec<String>,
+    /// TTL used by the fake-packet strategy.
+    pub fake_ttl: u8,
+    /// Default split offset inside the TLS record.
+    pub split_position: usize,
+    /// Host used by the auto-probe to decide whether a strategy works.
+    pub probe_host: String,
+    pub probe_timeout_ms: u64,
+}
+
+impl Default for DpiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: "auto".to_string(),
+            strategy: "auto".to_string(),
+            ports: vec![443, 80],
+            hosts: Vec::new(),
+            fake_ttl: 1,
+            split_position: 48,
+            probe_host: "www.gstatic.com".to_string(),
+            probe_timeout_ms: 8000,
+        }
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -135,6 +182,7 @@ impl Default for Config {
             resolver: ResolverConfig::default(),
             system_dns: SystemDnsConfig::default(),
             dnssec: DnssecConfig::default(),
+            dpi: DpiConfig::default(),
         }
     }
 }
@@ -236,6 +284,16 @@ impl Config {
             bail!("watchdog_interval_seconds must be greater than zero");
         }
         crate::validation::DnssecMode::parse(&self.dnssec.mode)?;
+        crate::dpi::strategy::Strategy::parse(&self.dpi.strategy)?;
+        if self.dpi.ports.iter().any(|port| *port == 0) {
+            bail!("dpi ports must be between 1 and 65535");
+        }
+        if self.dpi.fake_ttl == 0 {
+            bail!("dpi fake_ttl must be greater than zero");
+        }
+        if self.dpi.probe_timeout_ms < 500 || self.dpi.probe_timeout_ms > 60_000 {
+            bail!("dpi probe_timeout_ms must be between 500 and 60000");
+        }
         Ok(())
     }
 

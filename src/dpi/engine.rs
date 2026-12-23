@@ -1,0 +1,481 @@
+//! DPI engine: orchestration, statistics and the auto-probe selector.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+
+use crate::config::{Config, DpiConfig};
+use crate::dpi::packet;
+use crate::dpi::strategy::{Strategy, StrategyKind};
+use crate::dpi::tls;
+use crate::logging::Logger;
+
+/// A captured packet plus the opaque backend address needed to send it back.
+#[derive(Clone, Debug)]
+pub struct Packet {
+    pub data: Vec<u8>,
+    pub addr: Vec<u8>,
+}
+
+/// Packet backend abstraction. Implemented by the WinDivert backend on
+/// Windows; a null backend is used for tests and unsupported platforms.
+///
+/// All methods take `&self` so the engine can hold the backend in an `Arc`
+/// and shut it down from another thread while `recv` is blocked.
+pub trait Backend: Send + Sync {
+    /// Receive the next packet. Returns `None` when the backend is shut down.
+    fn recv(&self) -> Option<Packet>;
+    /// Send a packet back through the backend.
+    fn send(&self, packet: &Packet) -> Result<()>;
+    /// Unblock a pending `recv` call.
+    fn shutdown(&self);
+}
+
+/// Parameters the engine works with.
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    pub strategy: Strategy,
+    pub ports: Vec<u16>,
+    pub hosts: Vec<String>,
+    pub fake_ttl: u8,
+    pub split_position: usize,
+}
+
+impl EngineConfig {
+    pub fn from(config: &DpiConfig, strategy: Strategy) -> Self {
+        Self {
+            strategy,
+            ports: config.ports.clone(),
+            hosts: config.hosts.clone(),
+            fake_ttl: config.fake_ttl,
+            split_position: config.split_position,
+        }
+    }
+
+    /// WinDivert filter string for the configured ports.
+    pub fn filter(&self) -> String {
+        if self.ports.is_empty() {
+            "outbound and tcp".to_string()
+        } else {
+            let ports: Vec<String> = self.ports.iter().map(|port| format!("tcp.DstPort == {port}")).collect();
+            format!("outbound and tcp and ({})", ports.join(" or "))
+        }
+    }
+}
+
+/// Counters shown in the UI and logs.
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub packets_seen: u64,
+    pub packets_modified: u64,
+    pub packets_passed: u64,
+    pub errors: u64,
+}
+
+/// Public status snapshot used by the GUI and the CLI.
+#[derive(Clone, Debug)]
+pub struct DpiStatus {
+    pub running: bool,
+    pub strategy: String,
+    pub available: bool,
+    pub error: Option<String>,
+    pub stats: Stats,
+}
+
+/// The running DPI engine.
+pub struct Engine {
+    config: EngineConfig,
+    backend: Arc<dyn Backend>,
+    stats: Arc<Mutex<Stats>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Engine {
+    pub fn new(
+        config: EngineConfig,
+        backend: Arc<dyn Backend>,
+        stats: Arc<Mutex<Stats>>,
+        stop: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            config,
+            backend,
+            stats,
+            stop,
+        }
+    }
+
+    /// Process packets until stopped or the backend is shut down.
+    pub fn run(&mut self) {
+        while !self.stop.load(Ordering::SeqCst) {
+            let Some(packet) = self.backend.recv() else {
+                break;
+            };
+            self.process(&packet);
+        }
+    }
+
+    fn process(&self, packet: &Packet) {
+        self.bump(|stats| stats.packets_seen += 1);
+
+        let Some(ip) = packet::parse_ipv4(&packet.data) else {
+            self.pass(packet);
+            return;
+        };
+        let header_len = (ip.ihl as usize) * 4;
+        let Some(tcp) = packet::parse_tcp(&packet.data, header_len) else {
+            self.pass(packet);
+            return;
+        };
+        if !self.config.ports.is_empty() && !self.config.ports.contains(&tcp.dst_port) {
+            self.pass(packet);
+            return;
+        }
+
+        let payload_offset = packet::tcp_payload_offset(&ip, &tcp);
+        if payload_offset >= packet.data.len() {
+            self.pass(packet);
+            return;
+        }
+        let payload = &packet.data[payload_offset..];
+
+        // Only TLS ClientHello packets are candidates for modification.
+        let Some(client_hello) = tls::parse_client_hello(payload) else {
+            self.pass(packet);
+            return;
+        };
+        if !self.host_allowed(&client_hello) {
+            self.pass(packet);
+            return;
+        }
+        if !self.config.strategy.is_active() {
+            self.pass(packet);
+            return;
+        }
+
+        match self.config.strategy.kind {
+            StrategyKind::Split => {
+                let position = tls::split_position(&client_hello)
+                    .unwrap_or(self.config.split_position)
+                    .min(payload.len().saturating_sub(1));
+                match tls::split_segment(&packet.data, position) {
+                    Some((first, second)) => {
+                        let _ = self.backend.send(&Packet {
+                            data: first,
+                            addr: packet.addr.clone(),
+                        });
+                        let _ = self.backend.send(&Packet {
+                            data: second,
+                            addr: packet.addr.clone(),
+                        });
+                        self.bump(|stats| stats.packets_modified += 1);
+                    }
+                    None => {
+                        self.bump(|stats| stats.errors += 1);
+                        self.pass(packet);
+                    }
+                }
+            }
+            StrategyKind::Fake => {
+                // Send the fake low-TTL packet first, then the real one.
+                if let Some(fake) = tls::fake_ttl(&packet.data, self.config.fake_ttl) {
+                    let _ = self.backend.send(&Packet {
+                        data: fake,
+                        addr: packet.addr.clone(),
+                    });
+                }
+                self.pass(packet);
+                self.bump(|stats| stats.packets_modified += 1);
+            }
+            StrategyKind::Auto | StrategyKind::None => self.pass(packet),
+        }
+    }
+
+    /// Whether the strategy should apply to this ClientHello.
+    fn host_allowed(&self, client_hello: &tls::ClientHello) -> bool {
+        if self.config.hosts.is_empty() {
+            return true;
+        }
+        match &client_hello.sni {
+            Some(sni) => self
+                .config
+                .hosts
+                .iter()
+                .any(|host| sni.eq_ignore_ascii_case(host)),
+            None => false,
+        }
+    }
+
+    fn pass(&self, packet: &Packet) {
+        let _ = self.backend.send(packet);
+        self.bump(|stats| stats.packets_passed += 1);
+    }
+
+    fn bump(&self, update: impl FnOnce(&mut Stats)) {
+        if let Ok(mut stats) = self.stats.lock() {
+            update(&mut stats);
+        }
+    }
+}
+
+/// A backend that does nothing; used when the platform is unsupported or in
+/// tests.
+#[allow(dead_code)]
+pub struct NullBackend;
+
+impl Backend for NullBackend {
+    fn recv(&self) -> Option<Packet> {
+        None
+    }
+    fn send(&self, _packet: &Packet) -> Result<()> {
+        Ok(())
+    }
+    fn shutdown(&self) {}
+}
+
+/// Controller that owns the engine thread.
+pub struct DpiController {
+    running: Arc<AtomicBool>,
+    stats: Arc<Mutex<Stats>>,
+    backend: Option<Arc<dyn Backend>>,
+    handle: Option<JoinHandle<()>>,
+    strategy: Strategy,
+    last_error: Option<String>,
+}
+
+impl DpiController {
+    /// Start the engine with the configured strategy.
+    ///
+    /// In `auto` mode the controller probes the target host with each strategy
+    /// in turn and keeps the first one that completes a TLS handshake.
+    pub fn start(config: &Config, log: Logger) -> Result<Self> {
+        let dpi = &config.dpi;
+        let strategy = resolve_strategy(dpi, &log)?;
+        let backend = create_backend(dpi)?;
+
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut engine = Engine::new(
+            EngineConfig::from(dpi, strategy),
+            Arc::clone(&backend),
+            Arc::clone(&stats),
+            Arc::clone(&stop),
+        );
+        let handle = std::thread::Builder::new()
+            .name("dpi-engine".to_string())
+            .spawn(move || engine.run())
+            .context("cannot spawn the DPI engine thread")?;
+
+        log.info(format!(
+            "DPI engine started: {}",
+            strategy.describe()
+        ));
+        Ok(Self {
+            running: stop,
+            stats,
+            backend: Some(backend),
+            handle: Some(handle),
+            strategy,
+            last_error: None,
+        })
+    }
+
+    /// Stop the engine and wait for the thread to finish.
+    pub fn stop(&mut self) {
+        self.running.store(true, Ordering::SeqCst);
+        if let Some(backend) = self.backend.take() {
+            backend.shutdown();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.handle
+            .as_ref()
+            .map(|handle| !handle.is_finished())
+            .unwrap_or(false)
+    }
+
+    pub fn strategy(&self) -> Strategy {
+        self.strategy
+    }
+
+    pub fn status(&self) -> DpiStatus {
+        let stats = self.stats.lock().map(|stats| stats.clone()).unwrap_or_default();
+        DpiStatus {
+            running: self.is_running(),
+            strategy: self.strategy.describe(),
+            available: backend_available(),
+            error: self.last_error.clone(),
+            stats,
+        }
+    }
+}
+
+impl Drop for DpiController {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Resolve the strategy to use, running the auto-probe when needed.
+fn resolve_strategy(dpi: &DpiConfig, log: &Logger) -> Result<Strategy> {
+    let requested = Strategy::parse(&dpi.strategy)?;
+    if dpi.mode.eq_ignore_ascii_case("auto") || requested.kind == StrategyKind::Auto {
+        log.info("DPI: auto mode, probing strategies");
+        return auto_select(dpi, log);
+    }
+    Ok(requested)
+}
+
+/// Try each strategy from [`Strategy::auto_order`] until one works.
+///
+/// When no strategy passes the probe (for example the probe host is blocked
+/// by IP or unreachable), the first candidate is kept as a fallback: the
+/// engine still applies it, so the user gets a working desynchronisation
+/// attempt instead of a hard failure.
+fn auto_select(dpi: &DpiConfig, log: &Logger) -> Result<Strategy> {
+    let candidates = Strategy::auto_order();
+    for candidate in &candidates {
+        match try_strategy(dpi, *candidate, log) {
+            Ok(true) => return Ok(*candidate),
+            Ok(false) => continue,
+            Err(error) => {
+                // Backend errors (no admin rights, missing WinDivert) are
+                // fatal: no strategy can work without a packet backend.
+                log.warn(format!("DPI: strategy {} failed: {error}", candidate.describe()));
+                return Err(error);
+            }
+        }
+    }
+    let fallback = candidates[0];
+    log.warn(format!(
+        "DPI: ни одна стратегия не прошла проверку через {}, использую {}",
+        dpi.probe_host,
+        fallback.describe()
+    ));
+    Ok(fallback)
+}
+
+/// Run the engine with `strategy` in the background and probe the host.
+fn try_strategy(dpi: &DpiConfig, strategy: Strategy, log: &Logger) -> Result<bool> {
+    let backend = create_backend(dpi)?;
+    let stats = Arc::new(Mutex::new(Stats::default()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut engine = Engine::new(
+        EngineConfig::from(dpi, strategy),
+        Arc::clone(&backend),
+        Arc::clone(&stats),
+        Arc::clone(&stop),
+    );
+    let handle = std::thread::spawn(move || engine.run());
+
+    let ok = probe_host(&dpi.probe_host, Duration::from_millis(dpi.probe_timeout_ms));
+    stop.store(true, Ordering::SeqCst);
+    backend.shutdown();
+    let _ = handle.join();
+
+    if ok {
+        log.info(format!("DPI: стратегия {} работает", strategy.describe()));
+    }
+    Ok(ok)
+}
+
+/// Probe a host by performing a real HTTPS request through the local network
+/// stack. Any HTTP response counts as success; a network error counts as a
+/// failure. Runs in a dedicated thread with its own runtime.
+pub fn probe_host(host: &str, timeout: Duration) -> bool {
+    let host = host.to_string();
+    std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(_) => return false,
+        };
+        runtime.block_on(async move {
+            let client = match reqwest::Client::builder().timeout(timeout).build() {
+                Ok(client) => client,
+                Err(_) => return false,
+            };
+            match client.get(format!("https://{host}/")).send().await {
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        })
+    })
+    .join()
+    .unwrap_or(false)
+}
+
+/// Whether a packet backend can be created on this platform.
+pub fn backend_available() -> bool {
+    #[cfg(windows)]
+    {
+        crate::dpi::windivert::available()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Create the platform packet backend.
+fn create_backend(dpi: &DpiConfig) -> Result<Arc<dyn Backend>> {
+    #[cfg(windows)]
+    {
+        let backend = crate::dpi::windivert::WinDivertBackend::open(&EngineConfig::from(dpi, Strategy::new(StrategyKind::None)).filter())
+            .context("WinDivert недоступен: нужны права администратора и файл WinDivert.dll рядом с приложением")?;
+        return Ok(Arc::new(backend));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dpi;
+        anyhow::bail!("обход DPI поддерживается только на Windows")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DpiConfig;
+
+    fn config() -> DpiConfig {
+        DpiConfig {
+            ports: vec![443],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn filter_lists_ports() {
+        let engine = EngineConfig::from(&config(), Strategy::new(StrategyKind::Split));
+        assert_eq!(engine.filter(), "outbound and tcp and (tcp.DstPort == 443)");
+    }
+
+    #[test]
+    fn filter_without_ports_covers_all_tcp() {
+        let mut dpi = config();
+        dpi.ports.clear();
+        let engine = EngineConfig::from(&dpi, Strategy::new(StrategyKind::Split));
+        assert_eq!(engine.filter(), "outbound and tcp");
+    }
+
+    #[test]
+    fn null_backend_recv_returns_none() {
+        assert!(NullBackend.recv().is_none());
+    }
+
+    #[test]
+    fn engine_config_carries_strategy() {
+        let strategy = Strategy::parse("split:64").unwrap();
+        let engine = EngineConfig::from(&config(), strategy);
+        assert_eq!(engine.strategy.position, 64);
+    }
+}

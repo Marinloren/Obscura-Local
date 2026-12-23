@@ -4,6 +4,7 @@ mod config;
 mod core;
 mod diagnostics;
 mod dns;
+mod dpi;
 mod gui;
 mod logging;
 mod resolver;

@@ -42,6 +42,10 @@ pub enum Command {
         action: DnsAction,
         config: Option<PathBuf>,
     },
+    Dpi {
+        action: DpiAction,
+        config: Option<PathBuf>,
+    },
     Version,
     Help,
 }
@@ -60,6 +64,15 @@ pub enum DnsAction {
     Enable,
     Disable,
     Recover,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DpiAction {
+    Status,
+    Run,
+    Test,
+    On,
+    Off,
 }
 
 impl Command {
@@ -137,6 +150,17 @@ impl Command {
                 };
                 Ok(Command::Dns { action, config })
             }
+            Some("dpi") => {
+                let action = match iter.next().as_deref() {
+                    None | Some("status") => DpiAction::Status,
+                    Some("run") | Some("start") => DpiAction::Run,
+                    Some("test") | Some("probe") => DpiAction::Test,
+                    Some("on") | Some("enable") => DpiAction::On,
+                    Some("off") | Some("disable") => DpiAction::Off,
+                    Some(other) => bail!("unknown dpi action '{other}'"),
+                };
+                Ok(Command::Dpi { action, config })
+            }
             Some(other) => bail!("unknown command '{other}'"),
         }
     }
@@ -163,6 +187,7 @@ impl Command {
                 config,
             } => dnssec(&domain, &qtype, config.as_deref()),
             Command::Dns { action, config } => system_dns(action, config.as_deref()),
+            Command::Dpi { action, config } => dpi_command(action, config.as_deref()),
         }
     }
 }
@@ -181,6 +206,7 @@ fn print_help() {
   obscura-local resolvers                  состояние апстримов
   obscura-local dns status|enable|disable  управление системным DNS
   obscura-local dns recover                восстановить DNS из снимка после сбоя
+  obscura-local dpi status|on|off|test|run обход DPI (локальная десинхронизация)
   obscura-local version | help
 
 Опции:
@@ -526,6 +552,85 @@ fn system_dns(action: DnsAction, config_path: Option<&Path>) -> Result<()> {
     }
 }
 
+fn dpi_command(action: DpiAction, config_path: Option<&Path>) -> Result<()> {
+    use crate::dpi::engine::{backend_available, DpiController};
+
+    let (mut config, path) = load_config(config_path)?;
+    let logger = logger_for(&path, None);
+    match action {
+        DpiAction::Status => {
+            println!("== Обход DPI (локальная десинхронизация TLS) ==");
+            println!(
+                "Автозапуск:  {}",
+                if config.dpi.enabled { "включён" } else { "выключен" }
+            );
+            println!("Режим:       {}", config.dpi.mode);
+            println!("Стратегия:   {}", config.dpi.strategy);
+            println!(
+                "Порты:       {}",
+                config
+                    .dpi
+                    .ports
+                    .iter()
+                    .map(|port| port.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            println!(
+                "Хосты:       {}",
+                if config.dpi.hosts.is_empty() {
+                    "все".to_string()
+                } else {
+                    config.dpi.hosts.join(", ")
+                }
+            );
+            println!(
+                "WinDivert:   {}",
+                if backend_available() {
+                    "доступен"
+                } else {
+                    "не найден (нужен WinDivert.dll рядом с exe и права администратора)"
+                }
+            );
+            Ok(())
+        }
+        DpiAction::On => {
+            config.dpi.enabled = true;
+            config.save(&path)?;
+            println!("Автозапуск обхода DPI включён в {}.", path.display());
+            Ok(())
+        }
+        DpiAction::Off => {
+            config.dpi.enabled = false;
+            config.save(&path)?;
+            println!("Автозапуск обхода DPI выключен.");
+            Ok(())
+        }
+        DpiAction::Test => {
+            let controller = DpiController::start(&config, logger)?;
+            println!("Работающая стратегия: {}", controller.strategy().describe());
+            Ok(())
+        }
+        DpiAction::Run => {
+            let mut controller = DpiController::start(&config, logger)?;
+            println!(
+                "Обход DPI запущен: {}. Остановка — Ctrl+C.",
+                controller.strategy().describe()
+            );
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("cannot build the tokio runtime")?;
+            runtime.block_on(async {
+                tokio::signal::ctrl_c().await.ok();
+            });
+            controller.stop();
+            println!("Обход DPI остановлен.");
+            Ok(())
+        }
+    }
+}
+
 fn serve(args: ServeArgs) -> Result<()> {
     let (mut config, path) = load_config(args.config.as_deref())?;
     if let Some(bind) = args.bind {
@@ -708,6 +813,26 @@ mod tests {
         assert!(Command::parse(&args(&["frobnicate"])).is_err());
         assert!(Command::parse(&args(&["--nope"])).is_err());
         assert!(Command::parse(&args(&["resolve"])).is_err());
+    }
+
+    #[test]
+    fn parses_dpi_command() {
+        let parsed = Command::parse(&args(&["dpi"])).unwrap();
+        assert!(matches!(parsed, Command::Dpi { action: DpiAction::Status, .. }));
+
+        let parsed = Command::parse(&args(&["dpi", "run"])).unwrap();
+        assert!(matches!(parsed, Command::Dpi { action: DpiAction::Run, .. }));
+
+        let parsed = Command::parse(&args(&["dpi", "test"])).unwrap();
+        assert!(matches!(parsed, Command::Dpi { action: DpiAction::Test, .. }));
+
+        let parsed = Command::parse(&args(&["dpi", "on"])).unwrap();
+        assert!(matches!(parsed, Command::Dpi { action: DpiAction::On, .. }));
+
+        let parsed = Command::parse(&args(&["dpi", "off"])).unwrap();
+        assert!(matches!(parsed, Command::Dpi { action: DpiAction::Off, .. }));
+
+        assert!(Command::parse(&args(&["dpi", "nope"])).is_err());
     }
 
     #[test]

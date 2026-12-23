@@ -27,10 +27,26 @@
   (`dns recover`); DNSSEC status in the query log.
 - Windows integration tests (see `docs/testing-windows.md`).
 
+## 1.2 — local DPI bypass and dark UI (released)
+- Local-only DPI bypass (path B): desynchronisation of the TLS ClientHello
+  through WinDivert 2.2.2, loaded dynamically (no link-time dependency).
+- Strategies: `split` (ClientHello across two TCP segments), `fake` (low-TTL
+  fake packet before the real one), `auto` (probe host with every candidate
+  and keep the first working one, fallback to `split:48`), `none`.
+- Pure, unit-tested core: IPv4/TCP parsing, TLS ClientHello/SNI parsing,
+  RFC 1071 checksums, IPv4+TCP checksum recalculation, packet splitting.
+- Filters by destination ports and SNI host list; stats (seen / modified /
+  passed / errors); `dpi status|on|off|test|run` CLI commands.
+- GUI: near-black theme with violet accent buttons, new «Обход DPI» tab with
+  start/stop, strategy, counters and parameters; status moved to a bottom bar.
+- Packaging: `WinDivert.dll`, `WinDivert64.sys` and the LGPL-3.0 license are
+  shipped next to the executable.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.
 - Optional DNS-over-QUIC upstream.
+- More DPI strategies (fragment, oob) and per-host strategy overrides.
 
 ## Not promised
 No local-only design can provide a remote egress route or guarantee bypass of

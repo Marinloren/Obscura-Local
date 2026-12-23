@@ -57,14 +57,41 @@ $stage = Join-Path $distRoot "obscura-local-$Version-windows-x64"
 $archive = Join-Path $distRoot "obscura-local-$Version-windows-x64.zip"
 
 Write-Host "==> Assembling $stage"
-if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-New-Item -ItemType Directory -Path $stage | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $stage "config") | Out-Null
+if (Test-Path $stage) {
+    # Best effort: a loaded WinDivert64.sys driver keeps its file locked, so
+    # leftover files are skipped and overwritten below only when possible.
+    Get-ChildItem $stage -Force | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+}
+New-Item -ItemType Directory -Path $stage -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $stage "config") -Force | Out-Null
 
-Copy-Item $binary (Join-Path $stage "obscura-local.exe")
-Copy-Item (Join-Path $root "config\obscura.toml") (Join-Path $stage "config\obscura.toml")
-Copy-Item (Join-Path $root "LICENSE") (Join-Path $stage "LICENSE")
-Copy-Item (Join-Path $root "README.md") (Join-Path $stage "README.md")
+function Copy-Payload {
+    param([string]$Source, [string]$Target)
+    if (-not (Test-Path $Source)) { throw "missing payload file: $Source" }
+    try {
+        Copy-Item $Source $Target -Force -ErrorAction Stop
+    } catch {
+        $existing = Test-Path $Target
+        if ($existing -and ((Get-Item $Target).Length -eq (Get-Item $Source).Length)) {
+            Write-Host "    (kept locked file $Target)"
+        } else {
+            throw
+        }
+    }
+}
+
+Copy-Payload $binary (Join-Path $stage "obscura-local.exe")
+Copy-Payload (Join-Path $root "config\obscura.toml") (Join-Path $stage "config\obscura.toml")
+Copy-Payload (Join-Path $root "LICENSE") (Join-Path $stage "LICENSE")
+Copy-Payload (Join-Path $root "README.md") (Join-Path $stage "README.md")
+
+# WinDivert (LGPL-3.0): DLL and driver for the DPI bypass feature.
+$windivert = Join-Path $root "vendor\windivert"
+if (Test-Path (Join-Path $windivert "x64\WinDivert.dll")) {
+    Copy-Payload (Join-Path $windivert "x64\WinDivert.dll") (Join-Path $stage "WinDivert.dll")
+    Copy-Payload (Join-Path $windivert "x64\WinDivert64.sys") (Join-Path $stage "WinDivert64.sys")
+    Copy-Payload (Join-Path $windivert "LICENSE") (Join-Path $stage "WinDivert-LICENSE.txt")
+}
 
 $readme = @"
 Obscura Local $Version — Windows x64
@@ -88,14 +115,25 @@ Obscura Local $Version — Windows x64
   obscura-local.exe dns status
   obscura-local.exe dns recover    # вернуть настройки после сбоя
 
+Обход DPI (локальная десинхронизация TLS, не VPN):
+
+  obscura-local.exe dpi status     # состояние и настройки
+  obscura-local.exe dpi test       # подобрать работающую стратегию
+  obscura-local.exe dpi run        # запустить движок (Ctrl+C — остановка)
+
+Работает только на Windows от администратора; WinDivert.dll и
+WinDivert64.sys должны лежать рядом с obscura-local.exe (уже в архиве).
+Подробности — раздел «Обход DPI» в README.md.
+
 Порт 53 требует запуска от администратора. Для системного DNS используйте
 --system-dns (тоже от администратора); исходные настройки сохраняются в
 снимок и восстанавливаются при остановке.
 
 Конфигурация: config\obscura.toml (пример с комментариями).
 
-Ограничения: это не VPN; обход блокировок по IP/SNI/DPI не гарантируется;
-DoH/DoT шифруют только участок до резолвера. Подробности — README.md.
+Ограничения: это не VPN; обход блокировок по IP не гарантируется; DoH/DoT
+шифруют только участок до резолвера. Обход DPI помогает только при
+фильтрации по SNI/DPI. Подробности — README.md.
 "@
 
 Set-Content -Path (Join-Path $stage "START-HERE.txt") -Value $readme -Encoding UTF8
