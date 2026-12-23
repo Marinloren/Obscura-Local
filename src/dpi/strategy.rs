@@ -18,8 +18,9 @@ pub enum StrategyKind {
 pub struct Strategy {
     pub kind: StrategyKind,
     /// Byte offset inside the TLS record used by [`StrategyKind::Split`].
+    /// Zero means "automatic": split inside the SNI host name.
     pub position: usize,
-    /// TTL used by [`StrategyKind::Fake`].
+    /// TTL used by the [`StrategyKind::Fake`].
     pub ttl: u8,
 }
 
@@ -28,7 +29,7 @@ impl Strategy {
     pub fn new(kind: StrategyKind) -> Self {
         Self {
             kind,
-            position: 48,
+            position: 0,
             ttl: 1,
         }
     }
@@ -65,6 +66,9 @@ impl Strategy {
     pub fn describe(self) -> String {
         match self.kind {
             StrategyKind::Auto => "Автоподбор работающей стратегии".to_string(),
+            StrategyKind::Split if self.position == 0 => {
+                "Разделение ClientHello внутри имени хоста (SNI)".to_string()
+            }
             StrategyKind::Split => {
                 format!("Разделение ClientHello на два сегмента (позиция {})", self.position)
             }
@@ -83,23 +87,23 @@ impl Strategy {
         vec![
             Strategy {
                 kind: StrategyKind::Split,
-                position: 48,
+                position: 0,
                 ttl: 1,
+            },
+            Strategy {
+                kind: StrategyKind::Fake,
+                position: 0,
+                ttl: 1,
+            },
+            Strategy {
+                kind: StrategyKind::Fake,
+                position: 0,
+                ttl: 2,
             },
             Strategy {
                 kind: StrategyKind::Split,
                 position: 16,
                 ttl: 1,
-            },
-            Strategy {
-                kind: StrategyKind::Fake,
-                position: 48,
-                ttl: 1,
-            },
-            Strategy {
-                kind: StrategyKind::Fake,
-                position: 48,
-                ttl: 2,
             },
             Strategy {
                 kind: StrategyKind::Split,
@@ -127,6 +131,9 @@ mod tests {
         let split = Strategy::parse("split:64").unwrap();
         assert_eq!(split.kind, StrategyKind::Split);
         assert_eq!(split.position, 64);
+
+        // Bare "split" means automatic position inside the SNI.
+        assert_eq!(Strategy::parse("split").unwrap().position, 0);
 
         let fake = Strategy::parse("fake:3").unwrap();
         assert_eq!(fake.kind, StrategyKind::Fake);

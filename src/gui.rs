@@ -1258,7 +1258,9 @@ impl ObscuraApp {
             egui::Grid::new("dpi-stats").num_columns(2).show(ui, |ui| {
                 stat_row(ui, "Стратегия", &status.strategy);
                 stat_row(ui, "Пакетов просмотрено", &status.stats.packets_seen.to_string());
+                stat_row(ui, "ClientHello найдено", &status.stats.client_hellos.to_string());
                 stat_row(ui, "Изменено пакетов", &status.stats.packets_modified.to_string());
+                stat_row(ui, "QUIC заблокировано", &status.stats.quic_blocked.to_string());
                 stat_row(ui, "Пропущено без изменений", &status.stats.packets_passed.to_string());
                 stat_row(ui, "Ошибок", &status.stats.errors.to_string());
             });
@@ -1329,8 +1331,21 @@ impl ObscuraApp {
                 ui.label("Хост проверки");
                 ui.text_edit_singleline(&mut self.config.dpi.probe_host);
                 ui.end_row();
+
+                ui.label("Блокировать QUIC (UDP 443)");
+                ui.checkbox(
+                    &mut self.config.dpi.block_quic,
+                    "чтобы браузер перешёл на TCP",
+                );
+                ui.end_row();
             });
 
+        ui.add_space(4.0);
+        ui.colored_label(
+            MUTED,
+            "Хост проверки — заблокированный сайт (например, www.youtube.com): \
+             в режиме auto по нему подбирается стратегия.",
+        );
         ui.add_space(4.0);
         ui.label("Домены (SNI), по одному на строку. Пусто — все домены:");
         ui.add(

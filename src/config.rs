@@ -114,6 +114,9 @@ pub struct DpiConfig {
     /// Host used by the auto-probe to decide whether a strategy works.
     pub probe_host: String,
     pub probe_timeout_ms: u64,
+    /// Drop outgoing QUIC (UDP 443) so browsers fall back to TCP, where the
+    /// ClientHello desynchronisation works.
+    pub block_quic: bool,
 }
 
 impl Default for DpiConfig {
@@ -128,6 +131,7 @@ impl Default for DpiConfig {
             split_position: 48,
             probe_host: "www.gstatic.com".to_string(),
             probe_timeout_ms: 8000,
+            block_quic: true,
         }
     }
 }

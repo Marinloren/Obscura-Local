@@ -42,6 +42,16 @@
 - Packaging: `WinDivert.dll`, `WinDivert64.sys` and the LGPL-3.0 license are
   shipped next to the executable.
 
+## 1.2.1 — DPI fixes for YouTube and similar (released)
+- Split now lands **inside the SNI host name** (parsed offset), so neither
+  TCP segment contains the complete server name; previously the split was
+  before the SNI and the second segment still carried the full host name,
+  which stateless DPI blocked.
+- QUIC (UDP 443) is dropped by default (`block_quic = true`) so browsers
+  fall back to TCP/TLS where the ClientHello desynchronisation works.
+- New counters: `client_hellos` and `quic_blocked` shown in the GUI.
+- `probe_host` accepts full URLs; GUI hint to use a blocked site for auto.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.

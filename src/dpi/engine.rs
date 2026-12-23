@@ -42,6 +42,9 @@ pub struct EngineConfig {
     pub hosts: Vec<String>,
     pub fake_ttl: u8,
     pub split_position: usize,
+    /// Drop outgoing QUIC (UDP 443) so browsers fall back to TCP, where the
+    /// ClientHello desynchronisation works.
+    pub block_quic: bool,
 }
 
 impl EngineConfig {
@@ -52,16 +55,26 @@ impl EngineConfig {
             hosts: config.hosts.clone(),
             fake_ttl: config.fake_ttl,
             split_position: config.split_position,
+            block_quic: config.block_quic,
         }
     }
 
     /// WinDivert filter string for the configured ports.
     pub fn filter(&self) -> String {
-        if self.ports.is_empty() {
-            "outbound and tcp".to_string()
+        let tcp = if self.ports.is_empty() {
+            "tcp".to_string()
         } else {
-            let ports: Vec<String> = self.ports.iter().map(|port| format!("tcp.DstPort == {port}")).collect();
-            format!("outbound and tcp and ({})", ports.join(" or "))
+            let ports: Vec<String> = self
+                .ports
+                .iter()
+                .map(|port| format!("tcp.DstPort == {port}"))
+                .collect();
+            format!("tcp and ({})", ports.join(" or "))
+        };
+        if self.block_quic {
+            format!("outbound and (({tcp}) or (udp and udp.DstPort == 443))")
+        } else {
+            format!("outbound and {tcp}")
         }
     }
 }
@@ -73,6 +86,10 @@ pub struct Stats {
     pub packets_modified: u64,
     pub packets_passed: u64,
     pub errors: u64,
+    /// TLS ClientHello packets recognised by the parser.
+    pub client_hellos: u64,
+    /// Outgoing QUIC (UDP 443) packets dropped to force a TCP fallback.
+    pub quic_blocked: u64,
 }
 
 /// Public status snapshot used by the GUI and the CLI.
@@ -126,6 +143,22 @@ impl Engine {
             return;
         };
         let header_len = (ip.ihl as usize) * 4;
+
+        // QUIC runs over UDP 443. Blocking it makes browsers fall back to
+        // TCP/TLS, which the ClientHello desynchronisation can handle.
+        if ip.protocol == 17 {
+            let dst_port = packet
+                .data
+                .get(header_len + 2..header_len + 4)
+                .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]));
+            if self.config.block_quic && dst_port == Some(443) {
+                self.bump(|stats| stats.quic_blocked += 1);
+                return; // drop: do not re-inject
+            }
+            self.pass(packet);
+            return;
+        }
+
         let Some(tcp) = packet::parse_tcp(&packet.data, header_len) else {
             self.pass(packet);
             return;
@@ -147,6 +180,7 @@ impl Engine {
             self.pass(packet);
             return;
         };
+        self.bump(|stats| stats.client_hellos += 1);
         if !self.host_allowed(&client_hello) {
             self.pass(packet);
             return;
@@ -158,9 +192,14 @@ impl Engine {
 
         match self.config.strategy.kind {
             StrategyKind::Split => {
-                let position = tls::split_position(&client_hello)
-                    .unwrap_or(self.config.split_position)
-                    .min(payload.len().saturating_sub(1));
+                // Position 0 means automatic: split inside the SNI host name.
+                let position = if self.config.strategy.position == 0 {
+                    tls::split_position(&client_hello)
+                        .unwrap_or(self.config.split_position)
+                } else {
+                    self.config.strategy.position
+                }
+                .min(payload.len().saturating_sub(1));
                 match tls::split_segment(&packet.data, position) {
                     Some((first, second)) => {
                         let _ = self.backend.send(&Packet {
@@ -390,7 +429,17 @@ fn try_strategy(dpi: &DpiConfig, strategy: Strategy, log: &Logger) -> Result<boo
 /// stack. Any HTTP response counts as success; a network error counts as a
 /// failure. Runs in a dedicated thread with its own runtime.
 pub fn probe_host(host: &str, timeout: Duration) -> bool {
-    let host = host.to_string();
+    // Accept hosts like "https://www.youtube.com/" or " www.youtube.com ".
+    let host = host
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .trim()
+        .to_string();
+    if host.is_empty() {
+        return false;
+    }
     std::thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -456,15 +505,25 @@ mod tests {
     #[test]
     fn filter_lists_ports() {
         let engine = EngineConfig::from(&config(), Strategy::new(StrategyKind::Split));
-        assert_eq!(engine.filter(), "outbound and tcp and (tcp.DstPort == 443)");
+        assert_eq!(
+            engine.filter(),
+            "outbound and ((tcp and (tcp.DstPort == 443)) or (udp and udp.DstPort == 443))"
+        );
     }
 
     #[test]
     fn filter_without_ports_covers_all_tcp() {
         let mut dpi = config();
         dpi.ports.clear();
+        dpi.block_quic = false;
         let engine = EngineConfig::from(&dpi, Strategy::new(StrategyKind::Split));
         assert_eq!(engine.filter(), "outbound and tcp");
+    }
+
+    #[test]
+    fn filter_blocks_quic_udp_443() {
+        let engine = EngineConfig::from(&config(), Strategy::new(StrategyKind::Split));
+        assert!(engine.filter().contains("udp and udp.DstPort == 443"));
     }
 
     #[test]

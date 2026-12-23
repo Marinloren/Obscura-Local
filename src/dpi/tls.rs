@@ -18,6 +18,10 @@ const EXT_SERVER_NAME: u16 = 0x0000;
 pub struct ClientHello {
     /// Server Name Indication, when present.
     pub sni: Option<String>,
+    /// Offset of the SNI name inside the TCP payload.
+    pub sni_offset: Option<usize>,
+    /// Length of the SNI name in bytes.
+    pub sni_len: Option<usize>,
     /// Offset of the TLS record inside the TCP payload.
     pub record_offset: usize,
     /// Length of the whole TLS record (header included).
@@ -62,10 +66,15 @@ pub fn parse_client_hello(payload: &[u8]) -> Option<ClientHello> {
 
     let body_offset = 5 + 4;
     let body = &payload[body_offset..body_offset + hs_len];
-    let sni = parse_server_name(body);
+    let (sni, sni_offset, sni_len) = match parse_server_name(body) {
+        Some((name, offset, len)) => (Some(name), Some(offset), Some(len)),
+        None => (None, None, None),
+    };
 
     Some(ClientHello {
         sni,
+        sni_offset: sni_offset.map(|offset| body_offset + offset),
+        sni_len,
         record_offset: 0,
         record_len,
         body_offset,
@@ -73,8 +82,9 @@ pub fn parse_client_hello(payload: &[u8]) -> Option<ClientHello> {
     })
 }
 
-/// Extract the SNI from a ClientHello body.
-fn parse_server_name(body: &[u8]) -> Option<String> {
+/// Extract the SNI from a ClientHello body: the name, its offset inside the
+/// body and its length.
+fn parse_server_name(body: &[u8]) -> Option<(String, usize, usize)> {
     // version(2) + random(32)
     if body.len() < 34 {
         return None;
@@ -121,7 +131,10 @@ fn parse_server_name(body: &[u8]) -> Option<String> {
             return None;
         }
         if ext_type == EXT_SERVER_NAME {
-            return parse_sni_extension(&body[pos..pos + ext_len]);
+            let data_start = pos;
+            return parse_sni_extension(&body[pos..pos + ext_len]).map(|(name, offset, len)| {
+                (name, data_start + offset, len)
+            });
         }
         pos += ext_len;
     }
@@ -129,7 +142,7 @@ fn parse_server_name(body: &[u8]) -> Option<String> {
 }
 
 /// Parse the server_name extension payload.
-fn parse_sni_extension(data: &[u8]) -> Option<String> {
+fn parse_sni_extension(data: &[u8]) -> Option<(String, usize, usize)> {
     if data.len() < 2 {
         return None;
     }
@@ -147,7 +160,9 @@ fn parse_sni_extension(data: &[u8]) -> Option<String> {
             return None;
         }
         if name_type == 0 {
-            return String::from_utf8(data[pos..pos + name_len].to_vec()).ok();
+            return String::from_utf8(data[pos..pos + name_len].to_vec())
+                .ok()
+                .map(|name| (name, pos, name_len));
         }
         pos += name_len;
     }
@@ -157,18 +172,30 @@ fn parse_sni_extension(data: &[u8]) -> Option<String> {
 /// Choose a byte offset inside the TLS record at which the ClientHello can be
 /// split into two TCP segments.
 ///
-/// The split point is placed just before the SNI extension so the first
-/// segment carries a ClientHello without the server name.
+/// The split point is placed *inside* the SNI host name (around its middle),
+/// so that neither segment contains the complete server name. Stateless DPI
+/// middleboxes that inspect each TCP segment separately therefore do not see
+/// the blocked host; the server reassembles both segments as usual.
 pub fn split_position(ch: &ClientHello) -> Option<usize> {
     // The record header is 5 bytes; the handshake header is 4 bytes.
     let min = 5 + 4;
     if ch.record_len <= min {
         return None;
     }
-    // Prefer a point shortly before the end of the random+session_id block,
-    // which is where DPI middleboxes typically look for the SNI.
+    let limit = ch.record_len.saturating_sub(1);
+
+    if let (Some(offset), Some(len)) = (ch.sni_offset, ch.sni_len) {
+        // Split inside the name, at least one byte in and at least one byte
+        // before the end so both segments carry a part of the name.
+        let inside = offset + (len / 2).max(1);
+        if inside > offset && inside < offset + len && inside <= limit {
+            return Some(inside);
+        }
+    }
+
+    // No SNI: split after the random block, as a best-effort fallback.
     let candidate = min + 40;
-    Some(candidate.min(ch.record_len.saturating_sub(1)))
+    Some(candidate.min(limit))
 }
 
 /// Split a TCP segment carrying a TLS record into two segments at `position`
@@ -296,6 +323,11 @@ mod tests {
         assert_eq!(ch.sni.as_deref(), Some("www.youtube.com"));
         assert_eq!(ch.record_offset, 0);
         assert!(ch.record_len > 0);
+        let offset = ch.sni_offset.expect("sni offset");
+        assert_eq!(
+            &payload[offset..offset + ch.sni_len.unwrap()],
+            b"www.youtube.com"
+        );
     }
 
     #[test]
@@ -303,6 +335,38 @@ mod tests {
         let payload = client_hello_payload(None);
         let ch = parse_client_hello(&payload).expect("client hello");
         assert_eq!(ch.sni, None);
+        assert_eq!(ch.sni_offset, None);
+    }
+
+    /// Real ClientHello captured from a Windows TLS client for www.youtube.com.
+    fn real_client_hello() -> Vec<u8> {
+        let hex: String = [
+            "16030300bb010000b703036b2bca66f968b50d10e96cd41396d87ba59f06a92b",
+            "aea9669c4eb26085cd6db600002ac02cc02bc030c02f009f009ec024c023c028",
+            "c027c00ac009c014c013009d009c003d003c0035002f000a0100006400000014",
+            "001200000f7777772e796f75747562652e636f6d000a00080006001d00170018",
+            "000b00020100000d001a00180804080508060401050102010403050302030202",
+            "06010603002300000010000b000908687474702f312e3100170000ff01000100",
+        ]
+        .concat();
+        (0..hex.len() / 2)
+            .map(|index| u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn real_client_hello_splits_inside_sni() {
+        let payload = real_client_hello();
+        let ch = parse_client_hello(&payload).expect("real client hello");
+        assert_eq!(ch.sni.as_deref(), Some("www.youtube.com"));
+        assert_eq!(ch.sni_offset, Some(101));
+
+        let position = split_position(&ch).expect("position");
+        // The split must land inside the host name so neither segment holds
+        // the complete "www.youtube.com".
+        assert!(position > 101 && position < 101 + 15, "position {position}");
+        assert!(!payload[..position].windows(15).any(|w| w == b"www.youtube.com"));
+        assert!(!payload[position..].windows(15).any(|w| w == b"www.youtube.com"));
     }
 
     #[test]
@@ -323,6 +387,8 @@ mod tests {
         let position = split_position(&ch).expect("position");
         assert!(position < ch.record_len);
         assert!(position >= 9);
+        let offset = ch.sni_offset.expect("sni offset");
+        assert!(position > offset && position < offset + ch.sni_len.unwrap());
     }
 
     #[test]
@@ -364,6 +430,11 @@ mod tests {
         assert_eq!(tcp.flags, Tcp::ACK);
         // The flags byte must not spill over into the window field.
         assert_eq!(first_tcp.window, 0);
+
+        // Neither segment carries the complete host name.
+        let name = b"example.com";
+        assert!(!first_payload.windows(name.len()).any(|w| w == name));
+        assert!(!second_payload.windows(name.len()).any(|w| w == name));
     }
 
     #[test]

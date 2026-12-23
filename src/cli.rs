@@ -585,6 +585,15 @@ fn dpi_command(action: DpiAction, config_path: Option<&Path>) -> Result<()> {
                 }
             );
             println!(
+                "QUIC:        {}",
+                if config.dpi.block_quic {
+                    "блокируется (UDP 443 → браузер переходит на TCP)"
+                } else {
+                    "не трогаем"
+                }
+            );
+            println!("Хост пробы:  {}", config.dpi.probe_host);
+            println!(
                 "WinDivert:   {}",
                 if backend_available() {
                     "доступен"
