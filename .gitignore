@@ -7,6 +7,10 @@
 *.log
 obscura.toml.local
 
+# Windows resource compiler temp output (build.rs)
+packaging/windows/RCa*
+packaging/windows/obscura.res
+
 # Release archives built by packaging/windows/build-release.ps1
 /dist/
 

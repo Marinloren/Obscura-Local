@@ -16,8 +16,18 @@
 - Blocking diagnostics: DNS filtering categories, placeholder-address
   detection, TCP/443 probe and port 53 leak check.
 
+## 1.1 — DNSSEC and leak protection (released)
+- DNSSEC validation (RRSIG/DNSKEY/DS, chain to root trust anchors) with
+  `off`/`validate`/`upgrade` modes; EDNS0 DO-bit so RRSIG records are
+  actually requested from recursive resolvers.
+- DNS leak protection: classification of system DNS against the proxy
+  (Protected / Mixed / Leaking), shown in the GUI and `dns status`.
+- Stale-while-revalidate cache grace so answers survive upstream outages.
+- Sinkhole detection by comparing resolver answers; stale-snapshot recovery
+  (`dns recover`); DNSSEC status in the query log.
+- Windows integration tests (see `docs/testing-windows.md`).
+
 ## Next (not promised)
-- DNSSEC validation with a maintained validating resolver before claiming support.
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.
 - Optional DNS-over-QUIC upstream.

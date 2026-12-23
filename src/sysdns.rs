@@ -7,7 +7,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +45,43 @@ pub struct Snapshot {
 pub struct ApplyResult {
     pub changed: Vec<String>,
     pub skipped: Vec<String>,
+}
+
+/// Whether the current system DNS settings route lookups through the local
+/// proxy, bypass it, or mix both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeakState {
+    /// Every configured DNS server is the local proxy.
+    Protected,
+    /// Some servers point at the proxy and some bypass it.
+    Mixed,
+    /// No configured DNS server points at the proxy.
+    Leaking,
+    /// System DNS settings could not be read.
+    Unknown,
+}
+
+impl LeakState {
+    pub fn label(self) -> &'static str {
+        match self {
+            LeakState::Protected => "PROTECTED",
+            LeakState::Mixed => "MIXED",
+            LeakState::Leaking => "LEAKING",
+            LeakState::Unknown => "UNKNOWN",
+        }
+    }
+}
+
+/// Result of comparing the system DNS servers against the local proxy address.
+#[derive(Clone, Debug)]
+pub struct LeakReport {
+    pub state: LeakState,
+    /// Configured servers that point at the local proxy.
+    pub local: Vec<String>,
+    /// Configured servers that bypass the proxy (plaintext or third-party DoH).
+    pub external: Vec<String>,
+    /// Interfaces whose DNS could not be read or that have no DNS set.
+    pub detail: String,
 }
 
 /// Reads, applies and restores system DNS settings.
@@ -100,6 +137,27 @@ impl SystemDns {
         {
             bail!("system DNS management is not supported on this platform")
         }
+    }
+
+    /// Compare the currently configured system DNS servers with the local proxy
+    /// address to detect DNS leaks (lookups that bypass the proxy).
+    ///
+    /// `proxy` is the IP the local DNS server listens on (for example
+    /// `127.0.0.1`). A server equal to `proxy` counts as protected; any other
+    /// server (public DNS, ISP resolver) counts as a leak.
+    pub fn leak_report(&self, proxy: IpAddr) -> LeakReport {
+        let interfaces = match self.read_current() {
+            Ok(interfaces) => interfaces,
+            Err(error) => {
+                return LeakReport {
+                    state: LeakState::Unknown,
+                    local: Vec::new(),
+                    external: Vec::new(),
+                    detail: format!("cannot read system DNS: {error}"),
+                }
+            }
+        };
+        classify_leak(&interfaces, proxy)
     }
 
     #[cfg(windows)]
@@ -553,6 +611,59 @@ fn probe_proxy(bind: SocketAddr) -> bool {
     }
 }
 
+/// Classify DNS leak state from a list of configured interface servers.
+///
+/// Pure function so it can be unit-tested without touching the OS.
+fn classify_leak(interfaces: &[InterfaceDns], proxy: IpAddr) -> LeakReport {
+    let mut local = Vec::new();
+    let mut external = Vec::new();
+    let mut mixed_interfaces = 0usize;
+    for interface in interfaces {
+        let mut has_local = false;
+        let mut has_external = false;
+        for address in &interface.addresses {
+            let parsed: Option<IpAddr> = address.parse().ok();
+            let is_local = parsed == Some(proxy);
+            if is_local {
+                has_local = true;
+                if !local.contains(address) {
+                    local.push(address.clone());
+                }
+            } else {
+                has_external = true;
+                if !external.contains(address) {
+                    external.push(address.clone());
+                }
+            }
+        }
+        if has_local && has_external {
+            mixed_interfaces += 1;
+        }
+    }
+    let state = if local.is_empty() && external.is_empty() {
+        LeakState::Unknown
+    } else if external.is_empty() {
+        LeakState::Protected
+    } else if local.is_empty() {
+        LeakState::Leaking
+    } else {
+        LeakState::Mixed
+    };
+    let detail = if interfaces.is_empty() {
+        "no interface with configured DNS servers was found".to_string()
+    } else if mixed_interfaces > 0 {
+        format!("{mixed_interfaces} interface(s) use both the proxy and external servers")
+    } else {
+        format!("{} interface(s) checked", interfaces.len())
+    };
+    LeakReport {
+        state,
+        local,
+        external,
+        detail,
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn parse_nm_bool(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
@@ -763,5 +874,64 @@ version = 1\ntaken_at = 1\napplied_address = \"127.0.0.1\"\n\
         std::thread::sleep(Duration::from_millis(200));
         watchdog.stop();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn interface(name: &str, addresses: &[&str]) -> InterfaceDns {
+        InterfaceDns {
+            name: name.to_string(),
+            family: 4,
+            addresses: addresses.iter().map(|a| a.to_string()).collect(),
+            ignore_auto_dns: None,
+        }
+    }
+
+    #[test]
+    fn leak_report_protected_when_only_proxy() {
+        let proxy: IpAddr = "127.0.0.1".parse().unwrap();
+        let interfaces = vec![interface("Ethernet", &["127.0.0.1"])];
+        let report = classify_leak(&interfaces, proxy);
+        assert_eq!(report.state, LeakState::Protected);
+        assert_eq!(report.local, vec!["127.0.0.1".to_string()]);
+        assert!(report.external.is_empty());
+    }
+
+    #[test]
+    fn leak_report_leaking_when_only_external() {
+        let proxy: IpAddr = "127.0.0.1".parse().unwrap();
+        let interfaces = vec![interface("Ethernet", &["8.8.8.8", "1.1.1.1"])];
+        let report = classify_leak(&interfaces, proxy);
+        assert_eq!(report.state, LeakState::Leaking);
+        assert!(report.local.is_empty());
+        assert_eq!(report.external.len(), 2);
+    }
+
+    #[test]
+    fn leak_report_mixed_when_proxy_and_external() {
+        let proxy: IpAddr = "127.0.0.1".parse().unwrap();
+        let interfaces = vec![interface("Ethernet", &["127.0.0.1", "8.8.8.8"])];
+        let report = classify_leak(&interfaces, proxy);
+        assert_eq!(report.state, LeakState::Mixed);
+        assert_eq!(report.local.len(), 1);
+        assert_eq!(report.external.len(), 1);
+        assert!(report.detail.contains("both"));
+    }
+
+    #[test]
+    fn leak_report_unknown_without_dns() {
+        let proxy: IpAddr = "127.0.0.1".parse().unwrap();
+        let report = classify_leak(&[], proxy);
+        assert_eq!(report.state, LeakState::Unknown);
+        assert_eq!(LeakState::Protected.label(), "PROTECTED");
+    }
+
+    #[test]
+    fn leak_report_ignores_invalid_addresses() {
+        let proxy: IpAddr = "127.0.0.1".parse().unwrap();
+        let interfaces = vec![interface("Ethernet", &["not-an-ip", "127.0.0.1"])];
+        let report = classify_leak(&interfaces, proxy);
+        // An unparseable entry is treated as external (not the proxy).
+        assert_eq!(report.state, LeakState::Mixed);
+        assert_eq!(report.local, vec!["127.0.0.1".to_string()]);
+        assert_eq!(report.external, vec!["not-an-ip".to_string()]);
     }
 }

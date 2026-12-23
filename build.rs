@@ -93,7 +93,9 @@ fn compile_resource(rc: &PathBuf) {
     if let Some(dir) = sdk_include_dir() {
         for relative in ["um", "shared", "winrt"] {
             let candidate = dir.parent().unwrap_or(&dir).join(relative);
-            command.arg(format!("/i {}", candidate.display()));
+            // rc.exe expects the include path as a separate argument: passing
+            // "/i <path>" as a single string makes it ignore the path.
+            command.arg("/i").arg(candidate);
         }
     }
     command.arg("/fo").arg(&resource).arg(&script);

@@ -80,7 +80,13 @@ Obscura Local $Version — Windows x64
   obscura-local.exe version
   obscura-local.exe resolve example.com A
   obscura-local.exe check example.com
+  obscura-local.exe dnssec cloudflare.com
   obscura-local.exe serve -b 127.0.0.1:5353
+
+Системный DNS:
+
+  obscura-local.exe dns status
+  obscura-local.exe dns recover    # вернуть настройки после сбоя
 
 Порт 53 требует запуска от администратора. Для системного DNS используйте
 --system-dns (тоже от администратора); исходные настройки сохраняются в

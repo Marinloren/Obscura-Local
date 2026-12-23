@@ -148,6 +148,15 @@ impl Service {
                 self.metrics
                     .cache_entries
                     .store(cache.len() as u64, Ordering::Relaxed);
+                if self.log_queries {
+                    if let Some(question) = message.question() {
+                        self.log.info(format!(
+                            "{} {} -> cache hit",
+                            question.name,
+                            dns::type_name(question.qtype)
+                        ));
+                    }
+                }
                 let mut answer = hit;
                 dns::patch_id(&mut answer, &query);
                 return answer;
@@ -160,12 +169,14 @@ impl Service {
                 // DNSSEC: reject answers that fail validation when the policy
                 // requires authenticity. Validation errors are logged but do
                 // not block the answer.
-                match self.validator.validate(&query, &answer).await {
+                let dnssec_label = match self.validator.validate(&query, &answer).await {
                     Ok((validation::ValidationStatus::Secure, _)) => {
                         self.metrics.dnssec_secure.fetch_add(1, Ordering::Relaxed);
+                        "secure"
                     }
                     Ok((validation::ValidationStatus::Insecure, _)) => {
                         self.metrics.dnssec_insecure.fetch_add(1, Ordering::Relaxed);
+                        "insecure"
                     }
                     Ok((validation::ValidationStatus::Bogus, reason)) => {
                         self.metrics.dnssec_bogus.fetch_add(1, Ordering::Relaxed);
@@ -176,13 +187,15 @@ impl Service {
                         }
                         self.log
                             .warn(format!("DNSSEC validation failed (upgrade mode): {reason}"));
+                        "bogus"
                     }
-                    Ok((validation::ValidationStatus::Skipped, _)) => {}
+                    Ok((validation::ValidationStatus::Skipped, _)) => "skipped",
                     Err(error) => {
                         self.log
                             .warn(format!("DNSSEC validation error: {error}"));
+                        "error"
                     }
-                }
+                };
                 let parsed = dns::parse(&answer).ok();
                 let rcode = parsed.as_ref().map(|m| m.header.rcode()).unwrap_or(0);
                 let negative = matches!(rcode, 3 | 5);
@@ -203,11 +216,12 @@ impl Service {
                 if self.log_queries {
                     if let Some(question) = parsed.as_ref().and_then(|m| m.question()) {
                         self.log.info(format!(
-                            "{} {} -> rcode {} ({} records)",
+                            "{} {} -> rcode {} ({} records, dnssec {})",
                             question.name,
                             dns::type_name(question.qtype),
                             rcode,
-                            parsed.as_ref().map(|m| m.answers.len()).unwrap_or(0)
+                            parsed.as_ref().map(|m| m.answers.len()).unwrap_or(0),
+                            dnssec_label
                         ));
                     }
                 }

@@ -135,7 +135,7 @@ impl Validator {
             ));
         }
 
-        let message = match HickoryMessage::from_vec(answer) {
+        let mut message = match HickoryMessage::from_vec(answer) {
             Ok(message) => message,
             Err(error) => {
                 return Ok((
@@ -163,6 +163,24 @@ impl Validator {
                 ValidationStatus::Skipped,
                 format!("rcode {rcode} is not validated"),
             ));
+        }
+
+        // The answer we were given may come from a query without the EDNS0 DO
+        // bit, in which case the recursive resolver strips RRSIG records. Retry
+        // once with DO set before concluding the zone is unsigned.
+        if find_rrsig(&message, qtype).is_none() {
+            if let Some(question) = message.queries.first() {
+                let qname = question.name().to_ascii();
+                let qtype_code = u16::from(qtype);
+                let do_query = crate::dns::build_query_do(random_id(), &qname, qtype_code);
+                if let Ok(do_answer) = self.pool.resolve(&do_query).await {
+                    if let Ok(do_message) = HickoryMessage::from_vec(&do_answer) {
+                        if find_rrsig(&do_message, qtype).is_some() {
+                            message = do_message;
+                        }
+                    }
+                }
+            }
         }
 
         // Locate the RRSIG that covers the queried RRset.
@@ -273,7 +291,7 @@ impl Validator {
 
     /// Fetch and parse the DNSKEY RRset for a zone.
     async fn fetch_dnskeys(&self, zone: &Name) -> Result<Vec<Record>> {
-        let query = crate::dns::build_query(random_id(), &zone.to_ascii(), TYPE_DNSKEY);
+        let query = crate::dns::build_query_do(random_id(), &zone.to_ascii(), TYPE_DNSKEY);
         let answer = self.pool.resolve(&query).await?;
         let message = HickoryMessage::from_vec(&answer)?;
         Ok(message
@@ -312,7 +330,7 @@ impl Validator {
 
     /// Fetch DS records for a child zone from its parent.
     async fn fetch_ds(&self, _parent: &Name, child: &Name) -> Result<Vec<Record>> {
-        let query = crate::dns::build_query(random_id(), &child.to_ascii(), TYPE_DS);
+        let query = crate::dns::build_query_do(random_id(), &child.to_ascii(), TYPE_DS);
         let answer = self.pool.resolve(&query).await?;
         let message = HickoryMessage::from_vec(&answer)?;
         Ok(message

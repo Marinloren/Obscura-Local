@@ -12,7 +12,8 @@ use crate::dns;
 use crate::logging::{Event, Level, Logger};
 use crate::resolver::{EndpointHealth, ResolverPool};
 use crate::server::Running;
-use crate::sysdns::{ApplyResult, SystemDns, Watchdog};
+use crate::sysdns::{ApplyResult, LeakReport, SystemDns, Watchdog};
+use crate::validation::{self, DnssecMode, ValidationStatus, Validator};
 
 const TABS: [&str; 5] = ["Обзор", "Настройки", "Диагностика", "Системный DNS", "Журнал"];
 
@@ -36,6 +37,11 @@ enum Pending {
     Domain(DomainReport),
     Resolvers(Vec<EndpointHealth>),
     Connectivity(ConnectivityReport),
+    Dnssec {
+        domain: String,
+        status: ValidationStatus,
+        reason: String,
+    },
     SystemDns(std::result::Result<ApplyResult, String>),
     Message(String),
 }
@@ -54,11 +60,13 @@ struct ObscuraApp {
     pending_rx: mpsc::Receiver<Pending>,
     pending_tx: mpsc::Sender<Pending>,
     domain_report: Option<DomainReport>,
+    dnssec_report: Option<(String, ValidationStatus, String)>,
     resolvers: Vec<EndpointHealth>,
     connectivity: Option<ConnectivityReport>,
     busy: bool,
     endpoints_text: String,
     sysdns_message: String,
+    leak_report: Option<LeakReport>,
 }
 
 impl ObscuraApp {
@@ -81,11 +89,13 @@ impl ObscuraApp {
             pending_rx,
             pending_tx,
             domain_report: None,
+            dnssec_report: None,
             resolvers: Vec::new(),
             connectivity: None,
             busy: false,
             endpoints_text: String::new(),
             sysdns_message: String::new(),
+            leak_report: None,
         }
     }
 
@@ -279,6 +289,57 @@ impl ObscuraApp {
         });
     }
 
+    fn check_dnssec(&mut self) {
+        if self.busy {
+            return;
+        }
+        let name = self.domain.trim().to_string();
+        if name.is_empty() {
+            self.status = "Укажите домен для проверки DNSSEC".to_string();
+            return;
+        }
+        let config = self.config.clone();
+        let tx = self.pending_tx.clone();
+        let runtime = match self.ensure_runtime() {
+            Ok(()) => self.runtime.as_ref().expect("runtime initialised"),
+            Err(error) => {
+                self.status = format!("{error}");
+                return;
+            }
+        };
+        self.busy = true;
+        self.status = format!("Проверка DNSSEC для {name}…");
+        runtime.spawn(async move {
+            let result = async {
+                let pool = Arc::new(ResolverPool::new(
+                    config.resolver.endpoints.clone(),
+                    config.request_timeout(),
+                    config.max_backoff(),
+                    !config.policy.strict,
+                )?);
+                let query = dns::build_query_do(0x3c1d, &name, dns::TYPE_A);
+                let answer = pool.resolve(&query).await?;
+                let validator = Validator::new(pool, DnssecMode::Validate, validation::root_anchors());
+                Ok::<(ValidationStatus, String), anyhow::Error>(
+                    validator.validate(&query, &answer).await?,
+                )
+            }
+            .await;
+            match result {
+                Ok((status, reason)) => {
+                    let _ = tx.send(Pending::Dnssec {
+                        domain: name,
+                        status,
+                        reason,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send(Pending::Message(format!("Проверка DNSSEC не выполнена: {error}")));
+                }
+            }
+        });
+    }
+
     fn system_dns_manager(&mut self) -> Arc<SystemDns> {
         if self.system_dns.is_none() {
             let path = self
@@ -318,6 +379,29 @@ impl ObscuraApp {
         self.sysdns_message = "Восстановление системных настроек…".to_string();
     }
 
+    /// Drop a service handle whose startup failed (for example a port bind
+    /// error) so the start button becomes available again and the overview
+    /// stops showing stale metrics.
+    fn refresh_service_state(&mut self) {
+        let failed = match &self.running {
+            Some(handle) => match handle.status() {
+                Ok(_) => false,
+                Err(message) => message != "starting",
+            },
+            None => false,
+        };
+        if failed {
+            let message = self
+                .running
+                .as_ref()
+                .and_then(|handle| handle.status().err())
+                .unwrap_or_default();
+            self.running = None;
+            self.status = format!("Ошибка запуска службы: {message}");
+            self.logger.error(format!("DNS service failed to start: {message}"));
+        }
+    }
+
     fn poll_pending(&mut self) {
         while let Ok(message) = self.pending_rx.try_recv() {
             self.busy = false;
@@ -334,6 +418,14 @@ impl ObscuraApp {
                 Pending::Connectivity(report) => {
                     self.status = "Проверка связности завершена".to_string();
                     self.connectivity = Some(report);
+                }
+                Pending::Dnssec {
+                    domain,
+                    status,
+                    reason,
+                } => {
+                    self.status = format!("DNSSEC {domain}: {}", status.label());
+                    self.dnssec_report = Some((domain, status, reason));
                 }
                 Pending::SystemDns(result) => match result {
                     Ok(applied) => {
@@ -365,6 +457,7 @@ impl ObscuraApp {
 impl eframe::App for ObscuraApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_pending();
+        self.refresh_service_state();
 
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -461,6 +554,14 @@ impl ObscuraApp {
                 );
                 grid_row(ui, "Ошибок апстрима", &metrics.upstream_errors.to_string());
                 grid_row(ui, "Отклонено запросов", &(metrics.refused + metrics.invalid).to_string());
+                grid_row(
+                    ui,
+                    "DNSSEC (secure / insecure / bogus)",
+                    &format!(
+                        "{} / {} / {}",
+                        metrics.dnssec_secure, metrics.dnssec_insecure, metrics.dnssec_bogus
+                    ),
+                );
                 grid_row(ui, "Активных запросов", &metrics.active.to_string());
                 grid_row(
                     ui,
@@ -541,6 +642,16 @@ impl ObscuraApp {
             ui.label("Восстановление DNS при выходе");
             ui.checkbox(&mut self.config.system_dns.restore_on_exit, "включено");
             ui.end_row();
+
+            ui.label("DNSSEC");
+            egui::ComboBox::from_id_salt("dnssec-mode")
+                .selected_text(self.config.dnssec.mode.as_str())
+                .show_ui(ui, |ui| {
+                    for mode in ["off", "validate", "upgrade"] {
+                        ui.selectable_value(&mut self.config.dnssec.mode, mode.to_string(), mode);
+                    }
+                });
+            ui.end_row();
         });
 
         ui.add_space(8.0);
@@ -593,6 +704,12 @@ impl ObscuraApp {
                 .clicked()
             {
                 self.refresh_resolvers();
+            }
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("DNSSEC"))
+                .clicked()
+            {
+                self.check_dnssec();
             }
         });
         ui.separator();
@@ -655,6 +772,22 @@ impl ObscuraApp {
             for note in &report.notes {
                 ui.label(format!("• {note}"));
             }
+        }
+
+        if let Some((domain, status, reason)) = self.dnssec_report.clone() {
+            ui.add_space(6.0);
+            let color = match status {
+                ValidationStatus::Secure => egui::Color32::LIGHT_GREEN,
+                ValidationStatus::Insecure => egui::Color32::YELLOW,
+                ValidationStatus::Bogus => egui::Color32::LIGHT_RED,
+                ValidationStatus::Skipped => egui::Color32::GRAY,
+            };
+            ui.strong("DNSSEC");
+            ui.horizontal(|ui| {
+                ui.label(&domain);
+                ui.colored_label(color, status.label());
+            });
+            ui.label(&reason);
         }
 
         if let Some(report) = self.connectivity.clone() {
@@ -754,6 +887,9 @@ impl ObscuraApp {
                                 .collect::<Vec<_>>()
                                 .join(" | ")
                         };
+                        if let Ok(addr) = self.config.socket_addr() {
+                            self.leak_report = Some(manager.leak_report(addr.ip()));
+                        }
                     }
                     Err(error) => self.sysdns_message = format!("Ошибка: {error}"),
                 }
@@ -772,6 +908,23 @@ impl ObscuraApp {
                 self.restore_system_dns();
             }
         });
+        if let Some(report) = self.leak_report.clone() {
+            let color = match report.state {
+                crate::sysdns::LeakState::Protected => egui::Color32::LIGHT_GREEN,
+                crate::sysdns::LeakState::Mixed => egui::Color32::YELLOW,
+                crate::sysdns::LeakState::Leaking => egui::Color32::LIGHT_RED,
+                crate::sysdns::LeakState::Unknown => egui::Color32::GRAY,
+            };
+            ui.add_space(4.0);
+            ui.colored_label(color, format!("Защита от утечек DNS: {}", report.state.label()));
+            if !report.local.is_empty() {
+                ui.label(format!("  через прокси: {}", report.local.join(", ")));
+            }
+            if !report.external.is_empty() {
+                ui.label(format!("  в обход прокси: {}", report.external.join(", ")));
+            }
+            ui.label(format!("  {}", report.detail));
+        }
         if !self.sysdns_message.is_empty() {
             ui.add_space(6.0);
             ui.label(&self.sysdns_message);

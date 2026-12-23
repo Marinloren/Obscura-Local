@@ -493,6 +493,31 @@ pub fn build_query(id: u16, name: &str, rtype: u16) -> Vec<u8> {
     out
 }
 
+/// Build a query carrying an EDNS0 OPT record with the DNSSEC OK (DO) bit.
+///
+/// Recursive resolvers only include RRSIG records in the answer when the
+/// request asks for DNSSEC data via EDNS0 with DO=1.
+pub fn build_query_do(id: u16, name: &str, rtype: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(80);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&0x0100u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    out.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
+    out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+    out.extend_from_slice(&1u16.to_be_bytes()); // ARCOUNT: one OPT record
+    out.extend_from_slice(&encode_name(name));
+    out.extend_from_slice(&rtype.to_be_bytes());
+    out.extend_from_slice(&CLASS_IN.to_be_bytes());
+    // EDNS0 OPT pseudo-record.
+    out.push(0); // root owner name
+    out.extend_from_slice(&41u16.to_be_bytes()); // TYPE OPT
+    out.extend_from_slice(&4096u16.to_be_bytes()); // UDP payload size
+    // TTL: extended RCODE (0), version (0), flags with DO (0x8000).
+    out.extend_from_slice(&0x0000_8000u32.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // RDLENGTH
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,6 +548,21 @@ mod tests {
         assert_eq!(message.question().unwrap().name, "example.com");
         assert_eq!(message.question().unwrap().qtype, TYPE_A);
         assert!(!message.header.qr());
+    }
+
+    #[test]
+    fn dnssec_query_sets_do_bit() {
+        let packet = build_query_do(0x1234, "example.com", TYPE_A);
+        // Header: ARCOUNT is the last 16-bit field before the question.
+        let arcount = u16::from_be_bytes([packet[10], packet[11]]);
+        assert_eq!(arcount, 1, "query must carry one OPT record");
+        // OPT record: root name (0x00), type 41, class 4096, TTL 0x00008000.
+        let tail = &packet[packet.len() - 11..];
+        assert_eq!(tail[0], 0);
+        assert_eq!(&tail[1..3], &41u16.to_be_bytes());
+        assert_eq!(&tail[3..5], &4096u16.to_be_bytes());
+        assert_eq!(&tail[5..9], &0x0000_8000u32.to_be_bytes());
+        assert_eq!(&tail[9..11], &0u16.to_be_bytes());
     }
 
     #[test]

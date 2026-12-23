@@ -387,7 +387,7 @@ async fn run_dnssec(config: &Config, domain: &str, qtype: &str) -> Result<()> {
     // the command is useful even while the service runs with dnssec = "off".
     let validator = Validator::new(Arc::clone(&pool), DnssecMode::Validate, root_anchors());
 
-    let query = dns::build_query(0x3c1d, domain, qtype);
+    let query = dns::build_query_do(0x3c1d, domain, qtype);
     let answer = pool.resolve(&query).await.map_err(|e| anyhow::anyhow!(e))?;
     let message = dns::parse(&answer)?;
 
@@ -454,6 +454,19 @@ fn system_dns(action: DnsAction, config_path: Option<&Path>) -> Result<()> {
             } else {
                 println!("\nObscura меняла системный DNS: нет");
             }
+            let proxy = config.socket_addr()?.ip();
+            let leak = manager.leak_report(proxy);
+            println!(
+                "\nЗащита от утечек DNS: {} (прокси {proxy})",
+                leak.state.label()
+            );
+            if !leak.local.is_empty() {
+                println!("  через прокси: {}", leak.local.join(", "));
+            }
+            if !leak.external.is_empty() {
+                println!("  в обход прокси: {}", leak.external.join(", "));
+            }
+            println!("  {}", leak.detail);
             Ok(())
         }
         DnsAction::Enable => {
