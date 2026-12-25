@@ -153,11 +153,42 @@
 - Global `auto` in manual mode now also probes through the engine with the
   same honest TLS probe.
 
+## 1.5.2 — universal googlevideo/YouTube bypass and ~1 s per-host probe
+- Feedback on 1.5.1: YouTube pages loaded, but video hosts
+  (`rr*.googlevideo.com`), `accounts.youtube.com` and `dns.google.com` failed
+  every strategy and fell back to `disorder`. Root cause: the fake ClientHello
+  used a synthetic `aaaa….com` SNI, while Google GGC nodes and the TSPU only
+  treat fakes with a Google SNI as valid; split/disorder positions inside the
+  SNI were too deep for TLS 1.3, and the probe could hold the first ClientHello
+  for more than a second.
+- Fake packets now carry a real rustls TLS 1.3 ClientHello for `www.google.com`
+  (ALPN h2/http1.1), padded with an RFC 7685 padding extension to the length
+  of the real first segment so it fully overlaps the real payload during DPI
+  reassembly, and repeated 6 times (zapret's `--dpi-desync-repeats`).
+- New fooling method `md5sig`: a fake TCP-MD5 option (kind 19, length 18,
+  16-byte fake digest, two NOPs, data offset 10). A server without an MD5 key
+  drops the segment; the DPI still parses the Google ClientHello.
+- New strategies: `split2`/`disorder2` (split after two TLS record bytes, as
+  in zapret), `fake-md5sig`, `fake-md5sig-split`, `fake-md5sig-disorder`,
+  `fake-badseq-split`, `fake-badseq-disorder`. Auto candidates now start with
+  `fake-badseq-split:2`, `fake-badseq-disorder:2`, the md5sig variants and
+  `fake-split:2`/`fake-disorder:2`, then single fakes, split2/disorder2 and
+  low-TTL fakes last (close GGC nodes may receive them).
+- Fast probe: direct check 250 ms, then all candidates in parallel with a
+  600 ms fast budget (worst-case hold ≈ 0.85 s). If nothing passes in time,
+  the held ClientHello is released with the `disorder` fallback and the probe
+  threads keep running; the first late success upgrades the cache. The rustls
+  probe config (root store) is built once and shared.
+- Per-host strategy cache is shared with the base domain (`googlevideo.com`
+  for all `rr*.googlevideo.com`, `youtube.com` for `accounts.youtube.com`), so
+  only the first video host is probed. Retransmitted ClientHellos of the same
+  connection replace the held copy instead of being queued twice.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.
 - Optional DNS-over-QUIC upstream.
-- More DPI strategies (md5sig/ts fooling, fake+TTL combinations, per-host
+- More DPI strategies (ts fooling, multisplit/seqovl/tlsrec/oob, per-host
   strategy overrides).
 
 ## Not promised

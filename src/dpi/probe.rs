@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
@@ -78,8 +78,15 @@ fn connect_probe(
 }
 
 /// Build a rustls config that verifies certificates against the original
-/// host name using the bundled Mozilla root store.
+/// host name using the bundled Mozilla root store. The config is built once
+/// and shared by all probes: the per-host detector starts dozens of probes in
+/// parallel, and rebuilding the root store for each one would add latency.
 fn probe_config() -> Option<Arc<ClientConfig>> {
+    static CONFIG: OnceLock<Option<Arc<ClientConfig>>> = OnceLock::new();
+    CONFIG.get_or_init(build_probe_config).clone()
+}
+
+fn build_probe_config() -> Option<Arc<ClientConfig>> {
     let mut roots = RootCertStore::empty();
     roots.extend(TLS_SERVER_ROOTS.iter().cloned());
     // The ring provider is the only one enabled in Cargo.toml; the
@@ -90,7 +97,29 @@ fn probe_config() -> Option<Arc<ClientConfig>> {
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .ok()?;
-    Some(Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
+    let mut config = builder.with_root_certificates(roots).with_no_client_auth();
+    // Browsers offer ALPN; keeping it makes the probe ClientHello look like
+    // ordinary browser traffic to the DPI.
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Some(Arc::new(config))
+}
+
+/// A real TLS 1.3 ClientHello for `www.google.com`, used as the payload of
+/// fake packets. Google GGC nodes and the TSPU only treat fake ClientHellos
+/// with a Google SNI as valid (zapret's `tls_clienthello_www_google_com`).
+pub fn fake_client_hello() -> &'static [u8] {
+    static HELLO: OnceLock<Vec<u8>> = OnceLock::new();
+    HELLO.get_or_init(|| {
+        let Some(config) = probe_config() else {
+            return Vec::new();
+        };
+        let Ok(name) = ServerName::try_from("www.google.com".to_string()) else {
+            return Vec::new();
+        };
+        build_hello(&config, &name)
+            .map(|(_, hello)| hello)
+            .unwrap_or_default()
+    })
 }
 
 /// Create a fresh client connection and capture the ClientHello it wants to
@@ -142,23 +171,28 @@ pub fn probe(host: &str, strategy: Strategy, timeout: Duration, ports: &ProbePor
         return false;
     }
 
+    // Per-address budget: the overall timeout may cover several addresses, so
+    // one dead IP must not consume the whole budget.
+    const ADDR_TIMEOUT: Duration = Duration::from_millis(800);
     let deadline = Instant::now() + timeout;
     for addr in addrs {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
+        let attempt = remaining.min(ADDR_TIMEOUT);
+        let attempt_deadline = Instant::now() + attempt;
         let Some((mut stream, _port_guard)) =
-            connect_probe(addr, remaining.min(Duration::from_millis(600)), ports, strategy)
+            connect_probe(addr, attempt.min(Duration::from_millis(600)), ports, strategy)
         else {
             continue;
         };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        let attempt_left = attempt_deadline.saturating_duration_since(Instant::now());
+        if attempt_left.is_zero() {
             continue;
         }
-        let _ = stream.set_read_timeout(Some(remaining));
-        let _ = stream.set_write_timeout(Some(remaining));
+        let _ = stream.set_read_timeout(Some(attempt_left));
+        let _ = stream.set_write_timeout(Some(attempt_left));
         let _ = stream.set_nodelay(true);
 
         let Some((mut conn, hello)) = build_hello(&config, &server_name) else {
@@ -170,7 +204,7 @@ pub fn probe(host: &str, strategy: Strategy, timeout: Duration, ports: &ProbePor
 
         let mut buf = [0u8; 16384];
         let mut failed = false;
-        while Instant::now() < deadline && !failed {
+        while Instant::now() < attempt_deadline && !failed {
             match stream.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -273,24 +307,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn fake_client_hello_is_a_valid_google_hello() {
+        let hello = fake_client_hello();
+        assert!(!hello.is_empty());
+        let parsed = crate::dpi::tls::parse_client_hello(hello).expect("valid ClientHello");
+        assert_eq!(parsed.sni.as_deref(), Some("www.google.com"));
+        assert!(hello.len() < 1500);
+        // The real rustls hello can be padded to the size of a browser's
+        // first TCP segment and stays a valid ClientHello.
+        let padded =
+            crate::dpi::tls::pad_client_hello(hello, hello.len() + 300).expect("padded hello");
+        assert_eq!(padded.len(), hello.len() + 300);
+        let parsed = crate::dpi::tls::parse_client_hello(&padded).expect("padded ClientHello");
+        assert_eq!(parsed.sni.as_deref(), Some("www.google.com"));
+    }
+
     /// Live network check (run with `cargo test live_probe -- --ignored
-    /// --nocapture`). Verifies that the direct probe distinguishes reachable
-    /// hosts from blocked ones.
+    /// --nocapture`). Prints whether the direct probe reaches each host. The
+    /// network is not under test control (VPN, TSPU), so the result is
+    /// diagnostic only; the test asserts that probes finish in bounded time
+    /// and release their ports.
     #[test]
     #[ignore]
     fn live_probe_detects_direct_access() {
         let timeout = Duration::from_secs(3);
         let ports = new_probe_ports();
         let none = Strategy::new(StrategyKind::None);
-        let checks = [
-            ("www.google.com", true),
-            ("www.youtube.com", false),
-            ("discord.com", false),
-        ];
-        for (host, expected) in checks {
+        for host in ["www.google.com", "www.youtube.com", "discord.com"] {
+            let started = Instant::now();
             let got = probe(host, none, timeout, &ports);
-            println!("{host:22} direct: {got}");
-            assert_eq!(got, expected, "{host}");
+            println!("{host:22} direct: {got} ({:?})", started.elapsed());
+            assert!(started.elapsed() <= timeout + Duration::from_millis(800));
         }
         assert!(ports.lock().unwrap().is_empty());
     }

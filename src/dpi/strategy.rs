@@ -19,7 +19,7 @@ pub enum StrategyKind {
     /// Legacy: replace the SNI host name with an unknown name of the same
     /// length. Changes the ClientHello, so TLS 1.3 CertificateVerify fails.
     Alias,
-    /// Send a fake ClientHello (different SNI) with a low TTL before the real
+    /// Send a fake ClientHello (Google SNI) with a low TTL before the real
     /// one. The fake packet reaches the DPI but not the server.
     Fake,
     /// Send a fake ClientHello with a corrupted TCP checksum before the real
@@ -29,10 +29,23 @@ pub enum StrategyKind {
     FakeBadseq,
     /// Send a fake ClientHello without the TCP ACK flag.
     FakeDataNoAck,
+    /// Send a fake ClientHello with an invalid TCP-MD5 signature option
+    /// (`md5sig` fooling): the server drops it, the DPI parses the payload.
+    FakeMd5Sig,
     /// Fake ClientHello followed by a split of the real one.
     FakeSplit,
     /// Fake ClientHello followed by a disorder split of the real one.
     FakeDisorder,
+    /// Fake ClientHello (md5sig) followed by a split of the real one.
+    FakeMd5SigSplit,
+    /// Fake ClientHello (md5sig) followed by a disorder split of the real one.
+    FakeMd5SigDisorder,
+    /// Fake ClientHello with a shifted sequence number, then a split of the
+    /// real one (zapret's `fake,split2` with `badseq` fooling).
+    FakeBadseqSplit,
+    /// Fake ClientHello with a shifted sequence number, then a disorder split
+    /// of the real one.
+    FakeBadseqDisorder,
     /// Do not modify anything.
     None,
 }
@@ -59,16 +72,19 @@ impl Strategy {
         }
     }
 
-    /// Parse a strategy from its textual form: `auto`, `split`, `disorder`,
-    /// `fake`, `fake-badsum`, `fake-badseq`, `fake-noack`, `fake-split`,
-    /// `fake-disorder`, `none`, optionally with parameters (`split:64`,
-    /// `fake:3`).
+    /// Parse a strategy from its textual form: `auto`, `split`, `split2`,
+    /// `disorder`, `disorder2`, `fake`, `fake-badsum`, `fake-badseq`,
+    /// `fake-noack`, `fake-md5sig`, `fake-split`, `fake-disorder`,
+    /// `fake-md5sig-split`, `fake-md5sig-disorder`, `none`, optionally with
+    /// parameters (`split:64`, `fake:3`). `split2` and `disorder2` split
+    /// after two TLS record bytes, as in zapret.
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
         let (name, arg) = match raw.split_once(':') {
             Some((name, arg)) => (name.trim(), Some(arg.trim())),
             None => (raw.trim(), None),
         };
-        let kind = match name.to_ascii_lowercase().as_str() {
+        let lower = name.to_ascii_lowercase();
+        let kind = match lower.as_str() {
             "auto" => StrategyKind::Auto,
             "split" | "split2" => StrategyKind::Split,
             "split1" | "split-1" => StrategyKind::Split1,
@@ -80,12 +96,28 @@ impl Strategy {
             "fake-badsum" | "fakebadsum" | "badsum" => StrategyKind::FakeBadsum,
             "fake-badseq" | "fakebadseq" | "badseq" => StrategyKind::FakeBadseq,
             "fake-noack" | "fakenoack" | "datanoack" => StrategyKind::FakeDataNoAck,
+            "fake-md5sig" | "fakemd5sig" | "md5sig" => StrategyKind::FakeMd5Sig,
             "fake-split" | "fakesplit" | "fake+split" => StrategyKind::FakeSplit,
             "fake-disorder" | "fakedisorder" | "fake+disorder" => StrategyKind::FakeDisorder,
+            "fake-md5sig-split" | "md5sig-split" | "fake+md5sig+split" => {
+                StrategyKind::FakeMd5SigSplit
+            }
+            "fake-md5sig-disorder" | "md5sig-disorder" | "fake+md5sig+disorder" => {
+                StrategyKind::FakeMd5SigDisorder
+            }
+            "fake-badseq-split" | "badseq-split" | "fake+badseq+split" => {
+                StrategyKind::FakeBadseqSplit
+            }
+            "fake-badseq-disorder" | "badseq-disorder" | "fake+badseq+disorder" => {
+                StrategyKind::FakeBadseqDisorder
+            }
             "none" | "off" => StrategyKind::None,
             other => anyhow::bail!("unknown dpi strategy '{other}'"),
         };
         let mut strategy = Self::new(kind);
+        if matches!(lower.as_str(), "split2" | "disorder2") {
+            strategy.position = 2;
+        }
         if let Some(value) = arg {
             let parsed: u32 = value
                 .parse()
@@ -96,7 +128,11 @@ impl Strategy {
                 | StrategyKind::Disorder
                 | StrategyKind::Disorder1
                 | StrategyKind::FakeSplit
-                | StrategyKind::FakeDisorder => strategy.position = parsed as usize,
+                | StrategyKind::FakeDisorder
+                | StrategyKind::FakeMd5SigSplit
+                | StrategyKind::FakeMd5SigDisorder
+                | StrategyKind::FakeBadseqSplit
+                | StrategyKind::FakeBadseqDisorder => strategy.position = parsed as usize,
                 StrategyKind::Fake => strategy.ttl = parsed.clamp(1, 255) as u8,
                 _ => {}
             }
@@ -144,11 +180,26 @@ impl Strategy {
             StrategyKind::FakeDataNoAck => {
                 "Фейковый ClientHello без флага ACK".to_string()
             }
+            StrategyKind::FakeMd5Sig => {
+                "Фейковый ClientHello с опцией TCP MD5 (md5sig)".to_string()
+            }
             StrategyKind::FakeSplit => {
                 "Фейковый ClientHello + разделение настоящего".to_string()
             }
             StrategyKind::FakeDisorder => {
                 "Фейковый ClientHello + обратный порядок сегментов".to_string()
+            }
+            StrategyKind::FakeMd5SigSplit => {
+                "Фейковый ClientHello (md5sig) + разделение настоящего".to_string()
+            }
+            StrategyKind::FakeMd5SigDisorder => {
+                "Фейковый ClientHello (md5sig) + обратный порядок сегментов".to_string()
+            }
+            StrategyKind::FakeBadseqSplit => {
+                "Фейковый ClientHello (badseq) + разделение настоящего".to_string()
+            }
+            StrategyKind::FakeBadseqDisorder => {
+                "Фейковый ClientHello (badseq) + обратный порядок сегментов".to_string()
             }
             StrategyKind::None => "Без модификации пакетов".to_string(),
         }
@@ -163,10 +214,44 @@ impl Strategy {
     /// Concrete strategies tried by the global auto selector, in order.
     pub fn auto_order() -> Vec<Strategy> {
         vec![
-            Strategy::new(StrategyKind::Disorder),
-            Strategy::new(StrategyKind::Disorder1),
-            Strategy::new(StrategyKind::FakeBadsum),
+            Strategy {
+                kind: StrategyKind::FakeBadseqSplit,
+                position: 2,
+                ttl: 0,
+            },
+            Strategy {
+                kind: StrategyKind::FakeBadseqDisorder,
+                position: 2,
+                ttl: 0,
+            },
             Strategy::new(StrategyKind::FakeBadseq),
+            Strategy::new(StrategyKind::FakeBadsum),
+            Strategy::new(StrategyKind::FakeMd5Sig),
+            Strategy {
+                kind: StrategyKind::FakeSplit,
+                position: 2,
+                ttl: 0,
+            },
+            Strategy {
+                kind: StrategyKind::FakeDisorder,
+                position: 2,
+                ttl: 0,
+            },
+            Strategy::new(StrategyKind::FakeMd5SigSplit),
+            Strategy::new(StrategyKind::FakeMd5SigDisorder),
+            Strategy {
+                kind: StrategyKind::Disorder,
+                position: 2,
+                ttl: 0,
+            },
+            Strategy {
+                kind: StrategyKind::Split,
+                position: 2,
+                ttl: 0,
+            },
+            Strategy::new(StrategyKind::Disorder1),
+            Strategy::new(StrategyKind::Split1),
+            Strategy::new(StrategyKind::Disorder),
             Strategy::new(StrategyKind::FakeDataNoAck),
             Strategy {
                 kind: StrategyKind::Fake,
@@ -202,9 +287,36 @@ mod tests {
         assert_eq!(Strategy::parse("fake-badsum").unwrap().kind, StrategyKind::FakeBadsum);
         assert_eq!(Strategy::parse("badseq").unwrap().kind, StrategyKind::FakeBadseq);
         assert_eq!(Strategy::parse("datanoack").unwrap().kind, StrategyKind::FakeDataNoAck);
+        assert_eq!(Strategy::parse("md5sig").unwrap().kind, StrategyKind::FakeMd5Sig);
         assert_eq!(Strategy::parse("fake-split").unwrap().kind, StrategyKind::FakeSplit);
         assert_eq!(Strategy::parse("fake+disorder").unwrap().kind, StrategyKind::FakeDisorder);
+        assert_eq!(
+            Strategy::parse("fake-md5sig-split").unwrap().kind,
+            StrategyKind::FakeMd5SigSplit
+        );
+        assert_eq!(
+            Strategy::parse("fake-md5sig-disorder").unwrap().kind,
+            StrategyKind::FakeMd5SigDisorder
+        );
+        assert_eq!(
+            Strategy::parse("fake-badseq-split").unwrap().kind,
+            StrategyKind::FakeBadseqSplit
+        );
+        assert_eq!(
+            Strategy::parse("badseq-disorder").unwrap().kind,
+            StrategyKind::FakeBadseqDisorder
+        );
         assert_eq!(Strategy::parse("none").unwrap().kind, StrategyKind::None);
+    }
+
+    #[test]
+    fn split2_and_disorder2_use_position_two() {
+        let split = Strategy::parse("split2").unwrap();
+        assert_eq!(split.kind, StrategyKind::Split);
+        assert_eq!(split.position, 2);
+        let disorder = Strategy::parse("disorder2").unwrap();
+        assert_eq!(disorder.kind, StrategyKind::Disorder);
+        assert_eq!(disorder.position, 2);
     }
 
     #[test]

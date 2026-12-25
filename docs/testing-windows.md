@@ -221,6 +221,42 @@ unit-тесты (`sysdns.rs`): сериализация снимка, опред
 Живая проверка новых стратегий на реальном DPI требует прав администратора
 (WinDivert) и выполняется на сети пользователя.
 
+## v1.5.2: универсальный обход googlevideo/видео и автоподбор за ~1 секунду
+
+| Проверка | Результат |
+| --- | --- |
+| `cargo test dpi::` | 70 passed, 0 failed (1 живой тест `#[ignore]`): Google ClientHello + padding, `replace_payload`, `md5sig`, badseq/badsum/split2/disorder2, 6 повторов фейка, кэш по базовому домену, дедупликация удержанных пакетов |
+| `cargo test` | 140 passed, 0 failed (1 живой тест `#[ignore]`) |
+| Живая проба (`cargo test live_probe -- --ignored --nocapture`) | диагностическая: печатает прямой доступ и время; сеть (VPN/ТСПУ) нестабильна, жёстких ожиданий по доступности нет |
+| Живая проверка видео YouTube (`rr*.googlevideo.com`) | требует запуска от администратора (WinDivert) на сети пользователя |
+
+Что изменено по логу v1.5.1 (YouTube открывался, но `rr*.googlevideo.com`,
+`accounts.youtube.com`, `dns.google.com` падали в fallback `disorder`):
+
+- Фейковый ClientHello теперь — настоящий TLS 1.3 ClientHello для
+  `www.google.com` (с ALPN), а не синтетический `aaaa….com`: Google GGC и
+  ТСПУ принимают фейки только с Google-SNI. Он дополняется padding-расширением
+  RFC 7685 до длины настоящего первого сегмента (полное перекрытие при сборке
+  DPI) и отправляется 6 раз (аналог `--dpi-desync-repeats` в zapret).
+- Добавлен `md5sig` (фиктивная опция TCP MD5, kind 19, длина 18 + 2 NOP,
+  data offset 10): сервер без MD5-ключа отбрасывает сегмент, DPI читает
+  payload. Для близких GGC-узлов это надёжнее низкого TTL.
+- Новые стратегии: `split2`, `disorder2` (разрыв после двух байт TLS-записи,
+  как в zapret), `fake-md5sig`, `fake-md5sig-split`, `fake-md5sig-disorder`,
+  `fake-badseq-split`, `fake-badseq-disorder`. Кандидаты автоподбора
+  начинаются с `fake-badseq-split:2` / `fake-badseq-disorder:2` и md5sig-связок,
+  затем идут `fake-split:2` / `fake-disorder:2`, одиночные фейки,
+  `split2`/`disorder2` и в конце `fake` с TTL 2–8.
+- Скорость: прямой зонд 250 мс, затем все кандидаты параллельно с бюджетом
+  600 мс (худшее удержание ClientHello ≈ 0,85 с). Если за 600 мс никто не
+  прошёл, удержанный пакет отпускается с fallback `disorder`, а пробы
+  продолжаются в фоне; первый поздний успех обновляет кэш. Конфигурация
+  rustls-пробы (корневые сертификаты) строится один раз.
+- Кэш стратегий общий для базового домена: все `rr*.googlevideo.com`
+  используют стратегию, найденную для первого хоста; `accounts.youtube.com`
+  — для `youtube.com`. Повторный ClientHello той же TCP-сессии заменяет
+  удержанную копию, а не дублируется.
+
 ## Ограничения прогона
 
 - Windows 10 и Windows 11 не проверялись на отдельных чистых установках;

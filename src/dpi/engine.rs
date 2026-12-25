@@ -217,6 +217,27 @@ impl EngineInner {
                 None
             }
             None => {
+                // Reuse a strategy proven for a sibling subdomain: all
+                // rr*.googlevideo.com hosts, for example, share the strategy
+                // found for the first one instead of probing each video host.
+                let shared = base_domain(&key).and_then(|base| {
+                    self.host_cache.lock().ok().and_then(|cache| {
+                        match cache.get(&base) {
+                            Some(HostState::Ready(strategy))
+                                if strategy.kind != StrategyKind::None =>
+                            {
+                                Some(*strategy)
+                            }
+                            _ => None,
+                        }
+                    })
+                });
+                if let Some(strategy) = shared {
+                    if let Ok(mut cache) = self.host_cache.lock() {
+                        cache.insert(key, HostState::Ready(strategy));
+                    }
+                    return Some(strategy);
+                }
                 if let Ok(mut cache) = self.host_cache.lock() {
                     cache.insert(key.clone(), HostState::Probing);
                 }
@@ -227,14 +248,37 @@ impl EngineInner {
         }
     }
 
-    /// Hold a packet until the strategy for its host is known.
+    /// Hold a packet until the strategy for its host is known. A browser
+    /// retransmission of the same ClientHello (same host and source port)
+    /// replaces the held copy instead of being sent twice.
     fn hold(&self, key: &str, packet: &Packet) {
+        let flow = packet_flow_port(&packet.data);
         if let Ok(mut pending) = self.pending.lock() {
+            if let Some(flow) = flow {
+                if let Some(entry) = pending.iter_mut().find(|(held_key, held)| {
+                    held_key == key && packet_flow_port(&held.data) == Some(flow)
+                }) {
+                    *entry = (key.to_string(), packet.clone());
+                    return;
+                }
+            }
             // Bound the queue: the browser retransmits the ClientHello anyway.
             if pending.len() >= 64 {
                 pending.remove(0);
             }
             pending.push((key.to_string(), packet.clone()));
+        }
+    }
+
+    /// Remember an active strategy for the host and its base domain.
+    fn remember(&self, key: &str, strategy: Strategy) {
+        if strategy.kind == StrategyKind::None {
+            return;
+        }
+        if let Some(base) = base_domain(key) {
+            if let Ok(mut cache) = self.host_cache.lock() {
+                cache.insert(base, HostState::Ready(strategy));
+            }
         }
     }
 
@@ -244,19 +288,48 @@ impl EngineInner {
         let _ = std::thread::Builder::new()
             .name("dpi-probe".to_string())
             .spawn(move || {
-                let strategy = detect_host_strategy(&sni, &inner);
-                if strategy.kind != StrategyKind::None {
+                let detection = detect_host_strategy(&sni, &inner);
+                let strategy = detection.strategy;
+                if detection.confirmed && strategy.kind != StrategyKind::None {
                     if let Ok(mut preferred) = inner.preferred.lock() {
                         *preferred = Some(strategy);
                     }
+                    inner.remember(&key, strategy);
                 }
                 if let Ok(mut cache) = inner.host_cache.lock() {
-                    cache.insert(key, HostState::Ready(strategy));
+                    cache.insert(key.clone(), HostState::Ready(strategy));
                 }
                 // Send the held ClientHello right away instead of waiting for
                 // the next packet (the browser retransmission may be a second
                 // away, and WinDivert does not hold packets forever).
                 inner.flush_pending();
+                // When no candidate passed within the fast budget, keep
+                // listening: the first strategy that passes later upgrades the
+                // host entry and its base domain.
+                if let Some(receiver) = detection.late {
+                    let inner = Arc::clone(&inner);
+                    let _ = std::thread::Builder::new()
+                        .name("dpi-probe-late".to_string())
+                        .spawn(move || {
+                            let Ok(strategy) = receiver.recv() else {
+                                return;
+                            };
+                            if strategy.kind == StrategyKind::None {
+                                return;
+                            }
+                            inner.logger.info(format!(
+                                "DPI: {sni} — выбрана стратегия: {} (фоновая проба)",
+                                strategy.describe()
+                            ));
+                            if let Ok(mut preferred) = inner.preferred.lock() {
+                                *preferred = Some(strategy);
+                            }
+                            inner.remember(&key, strategy);
+                            if let Ok(mut cache) = inner.host_cache.lock() {
+                                cache.insert(key, HostState::Ready(strategy));
+                            }
+                        });
+                }
             });
     }
 
@@ -492,7 +565,7 @@ impl EngineInner {
                 }
             }
             StrategyKind::Fake => {
-                // Fake ClientHello with another SNI and a low TTL, then the
+                // Fake ClientHello with a Google SNI and a low TTL, then the
                 // real packet untouched. The fake reaches the DPI but dies on
                 // the way to the server.
                 let ttl = if strategy.ttl == 0 {
@@ -500,14 +573,16 @@ impl EngineInner {
                 } else {
                     strategy.ttl
                 };
-                let fake = tls::fake_sni(&packet.data, &client_hello)
+                let fake = self
+                    .fake_packet(packet, &client_hello, payload.len())
                     .and_then(|data| tls::fake_ttl(&data, ttl));
                 self.send_fake(packet, fake, false);
                 self.pass(packet);
                 self.bump(|stats| stats.packets_modified += 1);
             }
             StrategyKind::FakeBadsum => {
-                let fake = tls::fake_sni(&packet.data, &client_hello)
+                let fake = self
+                    .fake_packet(packet, &client_hello, payload.len())
                     .and_then(|data| tls::corrupt_tcp_checksum(&data));
                 // Clear the TCPChecksum flag so WinDivert injects the packet
                 // with the corrupted checksum instead of recomputing it.
@@ -516,21 +591,34 @@ impl EngineInner {
                 self.bump(|stats| stats.packets_modified += 1);
             }
             StrategyKind::FakeBadseq => {
-                let fake = tls::fake_sni(&packet.data, &client_hello)
+                let fake = self
+                    .fake_packet(packet, &client_hello, payload.len())
                     .and_then(|data| tls::shift_seq(&data, -10_000));
                 self.send_fake(packet, fake, false);
                 self.pass(packet);
                 self.bump(|stats| stats.packets_modified += 1);
             }
             StrategyKind::FakeDataNoAck => {
-                let fake = tls::fake_sni(&packet.data, &client_hello)
+                let fake = self
+                    .fake_packet(packet, &client_hello, payload.len())
                     .and_then(|data| tls::clear_ack_flag(&data));
                 self.send_fake(packet, fake, false);
                 self.pass(packet);
                 self.bump(|stats| stats.packets_modified += 1);
             }
+            StrategyKind::FakeMd5Sig => {
+                // Invalid TCP-MD5 option: a real server drops the segment, the
+                // DPI parses the Google ClientHello (md5sig fooling).
+                let fake = self
+                    .fake_packet(packet, &client_hello, payload.len())
+                    .and_then(|data| tls::add_md5_option(&data));
+                self.send_fake(packet, fake, false);
+                self.pass(packet);
+                self.bump(|stats| stats.packets_modified += 1);
+            }
             StrategyKind::FakeSplit | StrategyKind::FakeDisorder => {
-                let fake = tls::fake_sni(&packet.data, &client_hello)
+                let fake = self
+                    .fake_packet(packet, &client_hello, payload.len())
                     .and_then(|data| tls::corrupt_tcp_checksum(&data));
                 self.send_fake(packet, fake, true);
                 let disorder = strategy.kind == StrategyKind::FakeDisorder;
@@ -548,8 +636,74 @@ impl EngineInner {
                     }
                 }
             }
+            StrategyKind::FakeMd5SigSplit | StrategyKind::FakeMd5SigDisorder => {
+                let fake = self
+                    .fake_packet(packet, &client_hello, payload.len())
+                    .and_then(|data| tls::add_md5_option(&data));
+                self.send_fake(packet, fake, false);
+                let disorder = strategy.kind == StrategyKind::FakeMd5SigDisorder;
+                // zapret's `fake,split2` / `fake,disorder2`: split after two
+                // TLS record bytes unless an explicit position is configured.
+                let position = if strategy.position == 0 {
+                    2
+                } else {
+                    strategy.position
+                }
+                .min(payload.len().saturating_sub(1));
+                match tls::split_segment(&packet.data, position) {
+                    Some((first, second)) => self.send_segments(packet, first, second, disorder),
+                    None => {
+                        self.bump(|stats| stats.errors += 1);
+                        self.pass(packet);
+                    }
+                }
+            }
+            StrategyKind::FakeBadseqSplit | StrategyKind::FakeBadseqDisorder => {
+                let fake = self
+                    .fake_packet(packet, &client_hello, payload.len())
+                    .and_then(|data| tls::shift_seq(&data, -10_000));
+                self.send_fake(packet, fake, false);
+                let disorder = strategy.kind == StrategyKind::FakeBadseqDisorder;
+                let position = if strategy.position == 0 {
+                    2
+                } else {
+                    strategy.position
+                }
+                .min(payload.len().saturating_sub(1));
+                match tls::split_segment(&packet.data, position) {
+                    Some((first, second)) => self.send_segments(packet, first, second, disorder),
+                    None => {
+                        self.bump(|stats| stats.errors += 1);
+                        self.pass(packet);
+                    }
+                }
+            }
             StrategyKind::Auto | StrategyKind::None => self.pass(packet),
         }
+    }
+
+    /// Build a fake ClientHello packet for `packet`: a real TLS 1.3
+    /// ClientHello for `www.google.com` (Google GGC nodes and the TSPU only
+    /// accept fake ClientHellos with a Google SNI), padded to the length of
+    /// the real first segment so it fully overlaps the real payload during DPI
+    /// reassembly. Falls back to a same-length fake SNI if rustls cannot build
+    /// the hello.
+    fn fake_packet(
+        &self,
+        packet: &Packet,
+        client_hello: &tls::ClientHello,
+        payload_len: usize,
+    ) -> Option<Vec<u8>> {
+        let hello = probe::fake_client_hello();
+        if hello.is_empty() {
+            return tls::fake_sni(&packet.data, client_hello);
+        }
+        let payload = if hello.len() < payload_len {
+            tls::pad_client_hello(hello, payload_len).unwrap_or_else(|| hello.to_vec())
+        } else {
+            hello.to_vec()
+        };
+        tls::replace_payload(&packet.data, &payload)
     }
 
     /// Send the two halves of a split ClientHello, in reverse order for
@@ -587,7 +741,9 @@ impl EngineInner {
         self.bump(|stats| stats.packets_modified += 1);
     }
 
-    /// Inject a fake packet if it was built. With `clear_checksum` the
+    /// Inject a fake packet if it was built, repeated [`FAKE_REPEATS`] times
+    /// like zapret's `--dpi-desync-repeats` so the DPI definitely processes a
+    /// fake before the real ClientHello arrives. With `clear_checksum` the
     /// WinDivert `TCPChecksum` flag is cleared so a deliberately corrupted
     /// checksum is sent as-is.
     fn send_fake(&self, packet: &Packet, fake: Option<Vec<u8>>, clear_checksum: bool) {
@@ -599,12 +755,18 @@ impl EngineInner {
         if clear_checksum {
             clear_tcp_checksum_flag(&mut addr);
         }
-        if self
-            .backend
-            .send(&Packet { data: fake, addr })
-            .is_err()
-        {
-            self.bump(|stats| stats.errors += 1);
+        for _ in 0..FAKE_REPEATS {
+            if self
+                .backend
+                .send(&Packet {
+                    data: fake.clone(),
+                    addr: addr.clone(),
+                })
+                .is_err()
+            {
+                self.bump(|stats| stats.errors += 1);
+                return;
+            }
         }
     }
 
@@ -635,6 +797,11 @@ impl EngineInner {
     }
 }
 
+/// Number of fake packets sent before the real ClientHello. zapret uses 8–11
+/// repeats for the TSPU; a smaller burst is enough to poison the DPI state
+/// while keeping the latency and traffic low.
+const FAKE_REPEATS: usize = 6;
+
 /// Clear the `TCPChecksum` bit in a WinDivert address.
 ///
 /// `WINDIVERT_ADDRESS` starts with an 8-byte timestamp followed by a 64-bit
@@ -650,6 +817,42 @@ fn clear_tcp_checksum_flag(addr: &mut [u8]) {
     bytes.copy_from_slice(&addr[8..16]);
     let flags = u64::from_ne_bytes(bytes) & !(1u64 << 22);
     addr[8..16].copy_from_slice(&flags.to_ne_bytes());
+}
+
+/// Local source port of a TCP packet, used to recognise ClientHello
+/// retransmissions of the same connection while its host is being probed.
+fn packet_flow_port(data: &[u8]) -> Option<u16> {
+    let version = packet::ip_version(data)?;
+    let header_len = match version {
+        4 => (packet::parse_ipv4(data)?.ihl as usize) * 4,
+        6 => 40,
+        _ => return None,
+    };
+    Some(packet::parse_tcp(data, header_len)?.src_port)
+}
+
+/// Base domain used to share a per-host strategy between sibling subdomains
+/// (`rr2---sn-...googlevideo.com` -> `googlevideo.com`). Returns `None` for
+/// two-label hosts and for bare public suffixes like `co.uk`.
+fn base_domain(host: &str) -> Option<String> {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 3 {
+        return None;
+    }
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    const TWO_LEVEL_SUFFIXES: &[&str] = &[
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp", "ne.jp",
+        "or.jp", "com.br", "com.cn", "com.tr", "co.kr", "co.in", "com.mx", "com.ua", "co.za",
+        "com.sg", "com.hk", "com.tw",
+    ];
+    if TWO_LEVEL_SUFFIXES.contains(&last_two.as_str()) {
+        if labels.len() < 4 {
+            return None;
+        }
+        return Some(format!("{}.{}", labels[labels.len() - 3], last_two));
+    }
+    Some(last_two)
 }
 
 /// A backend that does nothing; used when the platform is unsupported or in
@@ -882,45 +1085,87 @@ fn resolve_strategy(dpi: &DpiConfig, log: &Logger) -> Result<Strategy> {
 /// path failed. None of them changes the ClientHello bytes, so a successful
 /// probe proves that the real handshake transcript stays intact.
 fn auto_probe_candidates() -> Vec<Strategy> {
+    let position = |kind: StrategyKind, position: usize| Strategy {
+        kind,
+        position,
+        ttl: 0,
+    };
     let mut candidates = vec![
-        Strategy::new(StrategyKind::Disorder),
-        Strategy::new(StrategyKind::Disorder1),
-        Strategy::new(StrategyKind::FakeBadsum),
+        // zapret's top recommendation for YouTube/googlevideo: a fake Google
+        // ClientHello with badseq/badsum/md5sig fooling, followed by a split
+        // or disorder after 1–2 TLS record bytes.
+        position(StrategyKind::FakeBadseqSplit, 2),
+        position(StrategyKind::FakeBadseqDisorder, 2),
+        position(StrategyKind::FakeBadseqSplit, 1),
+        position(StrategyKind::FakeBadseqDisorder, 1),
+        Strategy::new(StrategyKind::FakeMd5SigSplit),
+        Strategy::new(StrategyKind::FakeMd5SigDisorder),
+        position(StrategyKind::FakeSplit, 2),
+        position(StrategyKind::FakeDisorder, 2),
+        position(StrategyKind::FakeSplit, 1),
+        position(StrategyKind::FakeDisorder, 1),
         Strategy::new(StrategyKind::FakeBadseq),
+        Strategy::new(StrategyKind::FakeBadsum),
+        Strategy::new(StrategyKind::FakeMd5Sig),
+        position(StrategyKind::Split, 2),
+        Strategy::new(StrategyKind::Split1),
+        position(StrategyKind::Disorder, 2),
+        Strategy::new(StrategyKind::Disorder1),
+        // Automatic position inside the SNI host name.
+        Strategy::new(StrategyKind::Split),
+        Strategy::new(StrategyKind::Disorder),
         Strategy::new(StrategyKind::FakeDataNoAck),
-        Strategy::new(StrategyKind::FakeSplit),
-        Strategy::new(StrategyKind::FakeDisorder),
     ];
-    for ttl in [3u8, 5, 8, 12] {
+    // Low-TTL fakes help when the DPI sits closer than the server, but Google
+    // GGC nodes are often close to the ISP and a TTL fake may reach the
+    // server, so they are tried last.
+    for ttl in [2u8, 3, 4, 5, 6, 8] {
         candidates.push(Strategy {
             kind: StrategyKind::Fake,
             position: 0,
             ttl,
         });
     }
-    candidates.push(Strategy::new(StrategyKind::Split));
-    candidates.push(Strategy::new(StrategyKind::Split1));
     candidates
+}
+
+/// Result of the fast per-host detection.
+struct Detection {
+    strategy: Strategy,
+    /// True when the direct path or a candidate passed the probe.
+    confirmed: bool,
+    /// When no candidate passed within the fast budget, the probe threads
+    /// keep running and the first success is delivered here.
+    late: Option<std::sync::mpsc::Receiver<Strategy>>,
 }
 
 /// Pick a strategy for one SNI host by probing it.
 ///
-/// First the direct path is tested: hosts that are not blocked are left
-/// untouched. Then the strategy that worked for the previous host is tried,
-/// and the remaining candidates are probed in parallel. The first one that
+/// First the direct path is tested (250 ms): hosts that are not blocked are
+/// left untouched. Then the strategy that worked for the previous host is
+/// tried together with all candidates in parallel. The first one that
 /// completes a valid TLS handshake (with a certificate matching the original
-/// host) is cached and used for every ClientHello to this host.
-fn detect_host_strategy(sni: &str, inner: &EngineInner) -> Strategy {
-    let timeout = Duration::from_millis(600);
+/// host) is cached and used for every ClientHello to this host. If nothing
+/// passes within the fast budget (600 ms), the first candidate is used as a
+/// fallback and the held ClientHello is released, while the probe threads
+/// continue in the background: a late success upgrades the host entry.
+fn detect_host_strategy(sni: &str, inner: &EngineInner) -> Detection {
+    // Worst-case hold: DIRECT_TIMEOUT + FAST_BUDGET ≈ 0.85 s.
+    const DIRECT_TIMEOUT: Duration = Duration::from_millis(250);
+    const FAST_BUDGET: Duration = Duration::from_millis(600);
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(2000);
     let ports = &inner.probe_ports;
     let direct = Strategy::new(StrategyKind::None);
-    if probe::probe(sni, direct, timeout, ports) {
+    if probe::probe(sni, direct, DIRECT_TIMEOUT, ports) {
         inner.logger.info(format!("DPI: {sni} — прямой доступ, без обхода"));
-        return direct;
+        return Detection {
+            strategy: direct,
+            confirmed: true,
+            late: None,
+        };
     }
     // Try the strategy that worked for the previous host together with all
-    // other candidates, so the whole search fits into about one probe timeout
-    // (and inside the WinDivert queue time while the ClientHello is held).
+    // other candidates, so the whole search fits into about one second.
     let preferred = inner.preferred.lock().ok().and_then(|value| *value);
     let mut candidates = Vec::new();
     if let Some(strategy) = preferred {
@@ -939,27 +1184,51 @@ fn detect_host_strategy(sni: &str, inner: &EngineInner) -> Strategy {
         let _ = std::thread::Builder::new()
             .name("dpi-probe-candidate".to_string())
             .spawn(move || {
-                if probe::probe(&host, strategy, timeout, &ports) {
+                if probe::probe(&host, strategy, PROBE_TIMEOUT, &ports) {
                     let _ = sender.send(strategy);
                 }
             });
     }
     drop(sender);
-    // `recv` returns the first successful strategy, or `Err` once every
-    // candidate thread has finished without success.
-    if let Ok(strategy) = receiver.recv() {
-        inner.logger.info(format!(
-            "DPI: {sni} — выбрана стратегия: {}",
-            strategy.describe()
-        ));
-        return strategy;
+    match receiver.recv_timeout(FAST_BUDGET) {
+        Ok(strategy) => {
+            inner.logger.info(format!(
+                "DPI: {sni} — выбрана стратегия: {}",
+                strategy.describe()
+            ));
+            Detection {
+                strategy,
+                confirmed: true,
+                late: None,
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            // Every candidate failed quickly: nothing to wait for.
+            let fallback = Strategy::new(StrategyKind::Disorder);
+            inner.logger.warn(format!(
+                "DPI: {sni} — ни одна стратегия не прошла проверку, применяю {}",
+                fallback.describe()
+            ));
+            Detection {
+                strategy: fallback,
+                confirmed: false,
+                late: None,
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let fallback = Strategy::new(StrategyKind::Disorder);
+            inner.logger.warn(format!(
+                "DPI: {sni} — за {} мс стратегия не подтверждена, применяю {} (проба продолжается в фоне)",
+                FAST_BUDGET.as_millis(),
+                fallback.describe()
+            ));
+            Detection {
+                strategy: fallback,
+                confirmed: false,
+                late: Some(receiver),
+            }
+        }
     }
-    let fallback = Strategy::new(StrategyKind::Disorder);
-    inner.logger.warn(format!(
-        "DPI: {sni} — ни одна стратегия не прошла проверку, применяю {}",
-        fallback.describe()
-    ));
-    fallback
 }
 
 /// Try each strategy from [`Strategy::auto_order`] until one works.
@@ -1473,11 +1742,209 @@ mod tests {
             addr: vec![0u8; 64],
         });
         let sent = backend.sent_packets();
-        assert_eq!(sent.len(), 2);
-        assert_eq!(sent[1], original, "the real packet follows the fake one");
+        assert_eq!(sent.len(), FAKE_REPEATS + 1);
+        assert_eq!(sent[FAKE_REPEATS], original, "the real packet follows the fake ones");
         assert_eq!(sent[0][8], 5, "the fake packet carries the configured TTL");
         let fake_hello = tls::parse_client_hello(&sent[0][40..]).expect("fake client hello");
-        assert_ne!(fake_hello.sni.as_deref(), Some("www.youtube.com"));
+        assert_eq!(fake_hello.sni.as_deref(), Some("www.google.com"));
+    }
+
+    #[test]
+    fn fake_badsum_sends_a_google_client_hello_with_a_bad_checksum() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = RecordingBackend::new();
+        let engine = engine_with(Strategy::new(StrategyKind::FakeBadsum), &backend);
+        engine.inner.process(&Packet {
+            data: original.clone(),
+            addr: vec![0u8; 64],
+        });
+        let sent = backend.sent_packets();
+        assert_eq!(sent.len(), FAKE_REPEATS + 1);
+        assert_eq!(sent[FAKE_REPEATS], original);
+        let fake_hello = tls::parse_client_hello(&sent[0][40..]).expect("fake client hello");
+        assert_eq!(fake_hello.sni.as_deref(), Some("www.google.com"));
+        let original_tcp = packet::parse_tcp(&original, 20).expect("tcp");
+        let fake_tcp = packet::parse_tcp(&sent[0], 20).expect("tcp");
+        assert_eq!(fake_tcp.seq, original_tcp.seq, "the fake overlaps the real sequence range");
+        assert_ne!(fake_tcp.checksum, original_tcp.checksum);
+    }
+
+    #[test]
+    fn fake_md5sig_adds_the_md5_option_to_the_fake() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = RecordingBackend::new();
+        let engine = engine_with(Strategy::new(StrategyKind::FakeMd5Sig), &backend);
+        engine.inner.process(&Packet {
+            data: original.clone(),
+            addr: vec![0u8; 64],
+        });
+        let sent = backend.sent_packets();
+        assert_eq!(sent.len(), FAKE_REPEATS + 1);
+        assert_eq!(sent[FAKE_REPEATS], original);
+        let fake_tcp = packet::parse_tcp(&sent[0], 20).expect("tcp");
+        assert_eq!(fake_tcp.data_offset, 10, "the fake carries a 20-byte MD5 option");
+        assert_eq!(&sent[0][40..42], &[19, 18]);
+        let fake_hello = tls::parse_client_hello(&sent[0][60..]).expect("fake client hello");
+        assert_eq!(fake_hello.sni.as_deref(), Some("www.google.com"));
+        assert_eq!(sent[0].len(), 20 + 40 + fake_hello.available_len);
+    }
+
+    #[test]
+    fn fake_is_padded_to_the_real_segment_length() {
+        // A browser-like ClientHello larger than the Google fake: the fake is
+        // padded so it covers the same sequence range as the real segment.
+        let payload =
+            tls::pad_client_hello(&tls::tests::real_client_hello(), 800).expect("padded");
+        let original = ipv4_packet(&payload);
+        let backend = RecordingBackend::new();
+        let engine = engine_with(Strategy::new(StrategyKind::FakeBadsum), &backend);
+        engine.inner.process(&Packet {
+            data: original.clone(),
+            addr: vec![0u8; 64],
+        });
+        let sent = backend.sent_packets();
+        assert_eq!(sent.len(), FAKE_REPEATS + 1);
+        assert_eq!(sent[0].len(), original.len());
+        let fake_hello = tls::parse_client_hello(&sent[0][40..]).expect("fake client hello");
+        assert_eq!(fake_hello.sni.as_deref(), Some("www.google.com"));
+        assert_eq!(fake_hello.available_len, 800);
+        assert_eq!(sent[FAKE_REPEATS], original);
+    }
+
+    #[test]
+    fn fake_md5sig_split_sends_fake_then_two_segments() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = RecordingBackend::new();
+        let engine = engine_with(Strategy::new(StrategyKind::FakeMd5SigSplit), &backend);
+        engine.inner.process(&Packet {
+            data: original.clone(),
+            addr: vec![0u8; 64],
+        });
+        let sent = backend.sent_packets();
+        assert_eq!(sent.len(), FAKE_REPEATS + 2, "fakes + two real segments");
+        let fake_tcp = packet::parse_tcp(&sent[0], 20).expect("tcp");
+        assert_eq!(fake_tcp.data_offset, 10);
+        let first = packet::parse_tcp(&sent[FAKE_REPEATS], 20).expect("tcp");
+        let second = packet::parse_tcp(&sent[FAKE_REPEATS + 1], 20).expect("tcp");
+        assert_eq!(first.seq, 1000);
+        assert_eq!(second.seq, 1002, "default position is two TLS record bytes");
+        assert_eq!(&sent[FAKE_REPEATS][40..], &payload[..2]);
+        assert_eq!(&sent[FAKE_REPEATS + 1][40..], &payload[2..]);
+    }
+
+    #[test]
+    fn base_domain_groups_subdomains() {
+        assert_eq!(
+            base_domain("rr2---sn-aj5goc-5x.googlevideo.com").as_deref(),
+            Some("googlevideo.com")
+        );
+        assert_eq!(base_domain("www.youtube.com").as_deref(), Some("youtube.com"));
+        assert_eq!(base_domain("updates.discord.com").as_deref(), Some("discord.com"));
+        assert_eq!(base_domain("discord.com"), None);
+        assert_eq!(base_domain("example.co.uk"), None);
+        assert_eq!(base_domain("www.example.co.uk").as_deref(), Some("example.co.uk"));
+    }
+
+    #[test]
+    fn base_domain_cache_is_shared_between_subdomains() {
+        let payload = tls::tests::real_client_hello();
+        let backend = RecordingBackend::new();
+        let mut dpi = config();
+        dpi.mode = "smart".to_string();
+        let engine = Engine::new(
+            EngineConfig::from(&dpi, Strategy::new(StrategyKind::Auto)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        // The strategy proven for one youtube host must be reused for all its
+        // siblings (accounts.youtube.com, rr*.googlevideo.com is the same
+        // mechanism for the googlevideo.com base domain) without another probe.
+        engine.inner.host_cache.lock().unwrap().insert(
+            "youtube.com".to_string(),
+            HostState::Ready(Strategy::new(StrategyKind::FakeMd5SigSplit)),
+        );
+        let ch = tls::parse_client_hello(&payload).expect("client hello");
+        let packet = Packet {
+            data: ipv4_packet(&payload),
+            addr: vec![0u8; 64],
+        };
+        let strategy = engine.inner.effective_strategy(&ch, &packet);
+        assert_eq!(strategy, Some(Strategy::new(StrategyKind::FakeMd5SigSplit)));
+        assert!(engine.inner.pending.lock().unwrap().is_empty());
+        let cache = engine.inner.host_cache.lock().unwrap();
+        assert_eq!(
+            cache.get("www.youtube.com"),
+            Some(&HostState::Ready(Strategy::new(StrategyKind::FakeMd5SigSplit)))
+        );
+    }
+
+    #[test]
+    fn hold_replaces_a_retransmission_of_the_same_connection() {
+        let payload = tls::tests::real_client_hello();
+        let packet = Packet {
+            data: ipv4_packet(&payload),
+            addr: vec![0u8; 64],
+        };
+        let backend = RecordingBackend::new();
+        let mut dpi = config();
+        dpi.mode = "smart".to_string();
+        let engine = Engine::new(
+            EngineConfig::from(&dpi, Strategy::new(StrategyKind::Auto)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        engine.inner.hold("www.youtube.com", &packet);
+        engine.inner.hold("www.youtube.com", &packet);
+        assert_eq!(engine.inner.pending.lock().unwrap().len(), 1);
+
+        // A second connection (different source port) is held separately.
+        let mut other = packet.clone();
+        other.data[20..22].copy_from_slice(&52001u16.to_be_bytes());
+        engine.inner.hold("www.youtube.com", &other);
+        assert_eq!(engine.inner.pending.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn auto_probe_candidates_cover_google_fake_and_split2() {
+        let candidates = auto_probe_candidates();
+        assert!(candidates.contains(&Strategy::new(StrategyKind::FakeMd5Sig)));
+        assert!(candidates.contains(&Strategy::new(StrategyKind::FakeMd5SigSplit)));
+        assert!(candidates.contains(&Strategy::new(StrategyKind::FakeMd5SigDisorder)));
+        assert!(candidates.contains(&Strategy {
+            kind: StrategyKind::FakeBadseqSplit,
+            position: 2,
+            ttl: 0,
+        }));
+        assert!(candidates.contains(&Strategy {
+            kind: StrategyKind::FakeBadseqDisorder,
+            position: 2,
+            ttl: 0,
+        }));
+        assert!(candidates.contains(&Strategy {
+            kind: StrategyKind::Split,
+            position: 2,
+            ttl: 0,
+        }));
+        assert!(candidates.contains(&Strategy {
+            kind: StrategyKind::Disorder,
+            position: 2,
+            ttl: 0,
+        }));
+        assert!(candidates.iter().all(|strategy| strategy.is_active()));
+        assert!(candidates
+            .iter()
+            .all(|strategy| !matches!(strategy.kind, StrategyKind::Case | StrategyKind::Alias)));
     }
 
     #[test]
@@ -1495,18 +1962,19 @@ mod tests {
             addr,
         });
         let recorded = backend.sent.lock().unwrap();
-        assert_eq!(recorded.len(), 2);
-        let (fake, fake_addr) = &recorded[0];
+        assert_eq!(recorded.len(), FAKE_REPEATS + 1);
         let original_tcp = packet::parse_tcp(&original, 20).expect("tcp");
-        let fake_tcp = packet::parse_tcp(fake, 20).expect("tcp");
-        assert_ne!(fake_tcp.checksum, original_tcp.checksum);
-        let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(&fake_addr[8..16]);
-        let flags = u64::from_ne_bytes(bytes);
-        assert_eq!(flags & (1u64 << 22), 0, "TCPChecksum flag must be cleared");
-        assert_ne!(flags & (1u64 << 17), 0, "Outbound must be preserved");
-        assert_ne!(flags & (1u64 << 21), 0, "IPChecksum must be preserved");
-        assert_eq!(recorded[1].0, original);
+        for (fake, fake_addr) in &recorded[..FAKE_REPEATS] {
+            let fake_tcp = packet::parse_tcp(fake, 20).expect("tcp");
+            assert_ne!(fake_tcp.checksum, original_tcp.checksum);
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&fake_addr[8..16]);
+            let flags = u64::from_ne_bytes(bytes);
+            assert_eq!(flags & (1u64 << 22), 0, "TCPChecksum flag must be cleared");
+            assert_ne!(flags & (1u64 << 17), 0, "Outbound must be preserved");
+            assert_ne!(flags & (1u64 << 21), 0, "IPChecksum must be preserved");
+        }
+        assert_eq!(recorded[FAKE_REPEATS].0, original);
     }
 
     #[test]
@@ -1520,9 +1988,9 @@ mod tests {
             addr: vec![0u8; 64],
         });
         let sent = backend.sent_packets();
-        assert_eq!(sent.len(), 3, "fake + two disordered segments");
-        let first = packet::parse_tcp(&sent[1], 20).expect("tcp");
-        let second = packet::parse_tcp(&sent[2], 20).expect("tcp");
+        assert_eq!(sent.len(), FAKE_REPEATS + 2, "fakes + two disordered segments");
+        let first = packet::parse_tcp(&sent[FAKE_REPEATS], 20).expect("tcp");
+        let second = packet::parse_tcp(&sent[FAKE_REPEATS + 1], 20).expect("tcp");
         assert!(first.seq > second.seq);
     }
 

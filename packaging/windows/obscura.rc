@@ -24,12 +24,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Obscura Local"
             VALUE "FileDescription", "Obscura Local encrypted DNS proxy"
-            VALUE "FileVersion", "1.5.1.0"
+            VALUE "FileVersion", "1.5.2.0"
             VALUE "InternalName", "obscura-local"
             VALUE "LegalCopyright", "MIT License"
             VALUE "OriginalFilename", "obscura-local.exe"
             VALUE "ProductName", "Obscura Local"
-            VALUE "ProductVersion", "1.5.1.0"
+            VALUE "ProductVersion", "1.5.2.0"
         END
     END
     BLOCK "VarFileInfo"

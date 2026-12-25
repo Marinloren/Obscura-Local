@@ -505,6 +505,144 @@ pub fn clear_ack_flag(packet: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Replace the TCP payload of `packet` with `new_payload`, keeping the IP and
+/// TCP headers (including options) and refreshing lengths, flags and
+/// checksums. Used to send a complete fake ClientHello instead of the real
+/// (possibly segmented) one.
+pub fn replace_payload(packet: &[u8], new_payload: &[u8]) -> Option<Vec<u8>> {
+    let ip_len = ip_header_len(packet)?;
+    let tcp = packet::parse_tcp(packet, ip_len)?;
+    let tcp_len = (tcp.data_offset as usize) * 4;
+    let header_end = ip_len.checked_add(tcp_len)?;
+    if header_end > packet.len() || new_payload.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(header_end + new_payload.len());
+    out.extend_from_slice(&packet[..header_end]);
+    out.extend_from_slice(new_payload);
+    match packet[0] >> 4 {
+        4 => {
+            let total = u16::try_from(out.len()).ok()?;
+            out[2..4].copy_from_slice(&total.to_be_bytes());
+        }
+        6 => {
+            // IPv6 payload length covers the TCP header and the payload.
+            let payload_len = u16::try_from(tcp_len + new_payload.len()).ok()?;
+            out[4..6].copy_from_slice(&payload_len.to_be_bytes());
+        }
+        _ => return None,
+    }
+    out[ip_len + 13] |= (Tcp::PSH | Tcp::ACK) as u8;
+    packet::recalc_checksums(&mut out);
+    Some(out)
+}
+
+/// Append a TLS padding extension (RFC 7685) to a ClientHello record so that
+/// it becomes exactly `target_len` bytes long. A fake ClientHello padded to
+/// the length of the real first segment fully overlaps it during DPI
+/// reassembly. Returns `None` when the record cannot be padded (malformed,
+/// already longer than the target, or the difference is smaller than the
+/// 4-byte extension header).
+pub fn pad_client_hello(hello: &[u8], target_len: usize) -> Option<Vec<u8>> {
+    if target_len < hello.len() {
+        return None;
+    }
+    if target_len == hello.len() {
+        return Some(hello.to_vec());
+    }
+    let extra = target_len - hello.len();
+    if extra < 4 || hello.len() < 9 {
+        return None;
+    }
+    if hello[0] != 0x16 || hello[5] != 0x01 {
+        return None;
+    }
+    let record_len = u16::from_be_bytes([hello[3], hello[4]]) as usize;
+    if 5 + record_len != hello.len() {
+        return None;
+    }
+    // Walk the ClientHello body up to the extensions length field.
+    let mut pos = 9usize; // record header (5) + handshake header (4)
+    pos += 2 + 32; // legacy version + random
+    let session_id_len = *hello.get(pos)? as usize;
+    pos += 1 + session_id_len;
+    let cipher_len = u16::from_be_bytes([*hello.get(pos)?, *hello.get(pos + 1)?]) as usize;
+    pos += 2 + cipher_len;
+    let compression_len = *hello.get(pos)? as usize;
+    pos += 1 + compression_len;
+    let ext_len_pos = pos;
+    let ext_len = u16::from_be_bytes([*hello.get(pos)?, *hello.get(pos + 1)?]) as usize;
+    let ext_start = pos + 2;
+    // Only pad when the extensions block ends at the end of the record.
+    if ext_start + ext_len != hello.len() {
+        return None;
+    }
+    let new_record_len = record_len + extra;
+    let new_ext_len = ext_len + extra;
+    if new_record_len > u16::MAX as usize || new_ext_len > u16::MAX as usize {
+        return None;
+    }
+    let hs_len =
+        ((hello[6] as usize) << 16) | ((hello[7] as usize) << 8) | (hello[8] as usize);
+    let new_hs_len = hs_len + extra;
+    if new_hs_len > 0xFF_FFFF {
+        return None;
+    }
+    let padding_len = extra - 4;
+    let mut out = hello.to_vec();
+    out[3..5].copy_from_slice(&(new_record_len as u16).to_be_bytes());
+    out[6] = ((new_hs_len >> 16) & 0xff) as u8;
+    out[7] = ((new_hs_len >> 8) & 0xff) as u8;
+    out[8] = (new_hs_len & 0xff) as u8;
+    out[ext_len_pos..ext_len_pos + 2].copy_from_slice(&(new_ext_len as u16).to_be_bytes());
+    out.extend_from_slice(&[0x00, 0x15]); // padding extension type
+    out.extend_from_slice(&(padding_len as u16).to_be_bytes());
+    out.extend(std::iter::repeat(0u8).take(padding_len));
+    Some(out)
+}
+
+/// Rebuild the TCP header with a 20-byte TCP-MD5 option (kind 19, length 18,
+/// 16 bytes of digest) and refresh lengths and checksums. A server without a
+/// configured MD5 key drops such segments (`md5sig` fooling), while the DPI
+/// still reads the ClientHello payload. The fake digest is deliberately
+/// invalid.
+pub fn add_md5_option(packet: &[u8]) -> Option<Vec<u8>> {
+    let ip_len = ip_header_len(packet)?;
+    let tcp = packet::parse_tcp(packet, ip_len)?;
+    let tcp_len = (tcp.data_offset as usize) * 4;
+    let header_end = ip_len.checked_add(tcp_len)?;
+    if header_end > packet.len() || tcp_len < 20 {
+        return None;
+    }
+    let payload = &packet[header_end..];
+    let mut out = Vec::with_capacity(ip_len + 40 + payload.len());
+    out.extend_from_slice(&packet[..ip_len]);
+    // First 20 bytes of the TCP header, then the MD5 option, then the payload.
+    out.extend_from_slice(&packet[ip_len..ip_len + 20]);
+    out[ip_len + 12] = (10 << 4) | (packet[ip_len + 12] & 0x0f);
+    out.extend_from_slice(&[
+        19, 18, // kind, length (including kind and length)
+        0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+        0xcd, 0xef, // 16-byte fake digest
+        1, 1, // NOP padding to a 4-byte boundary
+    ]);
+    out.extend_from_slice(payload);
+    match packet[0] >> 4 {
+        4 => {
+            let total = u16::try_from(out.len()).ok()?;
+            out[2..4].copy_from_slice(&total.to_be_bytes());
+        }
+        6 => {
+            // IPv6 payload length covers the 40-byte TCP header and the payload.
+            let payload_len = u16::try_from(40 + payload.len()).ok()?;
+            out[4..6].copy_from_slice(&payload_len.to_be_bytes());
+        }
+        _ => return None,
+    }
+    packet::recalc_checksums(&mut out);
+    Some(out)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -935,5 +1073,96 @@ pub(crate) mod tests {
         let len = ch.sni_len.expect("len");
         assert_eq!(&modified[..offset], &payload[..offset]);
         assert_eq!(&modified[offset + len..], &payload[offset + len..]);
+    }
+
+    fn ipv4_tcp_checksum_is_valid(packet: &[u8]) -> bool {
+        let ip = packet::parse_ipv4(packet).expect("ipv4");
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&ip.src);
+        pseudo.extend_from_slice(&ip.dst);
+        pseudo.push(0);
+        pseudo.push(6);
+        pseudo.extend_from_slice(&((packet.len() - 20) as u16).to_be_bytes());
+        pseudo.extend_from_slice(&packet[20..]);
+        packet::checksum(&pseudo) == 0
+    }
+
+    #[test]
+    fn replace_payload_updates_lengths_flags_and_checksums() {
+        let payload = real_client_hello();
+        let packet = ipv4_tls_packet(&payload);
+        let replacement = [0x16, 0x03, 0x01, 0x00, 0x05, 1, 2, 3, 4, 5];
+        let replaced = replace_payload(&packet, &replacement).expect("replaced");
+        assert_eq!(replaced.len(), 40 + replacement.len());
+        let ip = packet::parse_ipv4(&replaced).expect("ipv4");
+        assert_eq!(ip.total_length as usize, replaced.len());
+        let tcp = packet::parse_tcp(&replaced, 20).expect("tcp");
+        assert_eq!(tcp.flags & (Tcp::PSH | Tcp::ACK), Tcp::PSH | Tcp::ACK);
+        assert_eq!(&replaced[40..], &replacement);
+        assert!(ipv4_tcp_checksum_is_valid(&replaced));
+        assert!(replace_payload(&packet, &[]).is_none());
+    }
+
+    #[test]
+    fn replace_payload_works_for_ipv6() {
+        let (packet, _) = ipv6_tls_packet("www.youtube.com");
+        let replacement = [0x16, 0x03, 0x01, 0x00, 0x04, 9, 8, 7, 6];
+        let replaced = replace_payload(&packet, &replacement).expect("replaced");
+        let ip = packet::parse_ipv6(&replaced).expect("ipv6");
+        assert_eq!(ip.payload_len as usize, 20 + replacement.len());
+        assert_eq!(&replaced[60..], &replacement);
+    }
+
+    #[test]
+    fn pad_client_hello_grows_the_record_and_keeps_the_sni() {
+        let payload = real_client_hello();
+        let target = payload.len() + 101;
+        let padded = pad_client_hello(&payload, target).expect("padded");
+        assert_eq!(padded.len(), target);
+        assert_eq!(u16::from_be_bytes([padded[3], padded[4]]) as usize, target - 5);
+        let parsed = parse_client_hello(&padded).expect("padded client hello");
+        assert_eq!(parsed.sni.as_deref(), Some("www.youtube.com"));
+        // The padding extension is the last one: type 21, length 97, zeros.
+        assert_eq!(&padded[target - 101..target - 99], &[0x00, 0x15]);
+        assert_eq!(
+            u16::from_be_bytes([padded[target - 99], padded[target - 98]]) as usize,
+            97
+        );
+        assert!(padded[target - 97..].iter().all(|byte| *byte == 0));
+        // Target equal to the current length is a no-op; smaller or
+        // unpaddable targets are rejected.
+        assert_eq!(pad_client_hello(&payload, payload.len()).unwrap(), payload);
+        assert!(pad_client_hello(&payload, payload.len() - 1).is_none());
+        assert!(pad_client_hello(&payload, payload.len() + 2).is_none());
+    }
+
+    #[test]
+    fn add_md5_option_sets_data_offset_and_keeps_the_payload() {
+        let payload = real_client_hello();
+        let packet = ipv4_tls_packet(&payload);
+        let original = packet::parse_tcp(&packet, 20).expect("tcp");
+        let with_md5 = add_md5_option(&packet).expect("md5");
+        assert_eq!(with_md5.len(), packet.len() + 20);
+        let ip = packet::parse_ipv4(&with_md5).expect("ipv4");
+        assert_eq!(ip.total_length as usize, with_md5.len());
+        let tcp = packet::parse_tcp(&with_md5, 20).expect("tcp");
+        assert_eq!(tcp.data_offset, 10);
+        assert_eq!(tcp.seq, original.seq);
+        assert_eq!(tcp.ack, original.ack);
+        assert_eq!(tcp.flags, original.flags);
+        assert_eq!(&with_md5[40..42], &[19, 18]);
+        assert_eq!(&with_md5[60..], &payload[..]);
+        assert!(ipv4_tcp_checksum_is_valid(&with_md5));
+    }
+
+    #[test]
+    fn add_md5_option_works_for_ipv6() {
+        let (packet, _) = ipv6_tls_packet("www.youtube.com");
+        let with_md5 = add_md5_option(&packet).expect("md5");
+        assert_eq!(with_md5.len(), packet.len() + 20);
+        let tcp = packet::parse_tcp(&with_md5, 40).expect("tcp");
+        assert_eq!(tcp.data_offset, 10);
+        let ip = packet::parse_ipv6(&with_md5).expect("ipv6");
+        assert_eq!(ip.payload_len as usize, with_md5.len() - 40);
     }
 }
