@@ -89,6 +89,40 @@
   «DNS» (service + system DNS), «Диагностика» and «Журнал». DPI parameters
   moved to «Настройки»; saving them restarts a running engine.
 
+## 1.5.0 — universal per-host bypass and tray (released)
+- Root cause of «ClientHello modified but YouTube/Discord still blocked»:
+  Chrome/Edge send a ~2 KB ClientHello (post-quantum ML-KEM key share) that is
+  split across two TCP segments; the parser required the whole TLS record in
+  one segment and skipped it, and the case-mix trick is not universal
+  (Discord's filter normalises the case).
+- Parser now accepts a truncated TLS record as long as the SNI extension is
+  complete in the available bytes; large segmented ClientHellos are rewritten
+  in their first segment (lengths and TCP sequence numbers stay unchanged).
+- New `alias` strategy: replaces the SNI host name with an unknown same-length
+  name (`discord.com` → `aaaaaaaaaaa`). DPI sees no blocked domain while the
+  server returns its default certificate, which still covers the original host
+  (verified live: YouTube/Google `*.youtube.com`, Discord `discord.com`,
+  `*.discord.gg`, `*.discordapp.com`).
+- Per-host automatic detection in `smart`/`auto` modes: a real TLS probe
+  (rustls, certificate verified against the original host) checks the direct
+  path first, then `alias`, `case`, `split`; the first working technique is
+  cached for the SNI. Directly reachable hosts are never touched, so one run
+  covers any blocked service (sites, Discord, games) instead of one probe host.
+  The probe runs in a background thread while the engine keeps processing the
+  WinDivert queue; probe packets are marked by their local port (`ProbePorts`)
+  and pass untouched, and the triggering ClientHello is held until the
+  decision is ready, then sent modified. The startup `probe_host` check in
+  `smart` mode runs before WinDivert is opened, and the monitor uses the same
+  port-marked probe to measure the real direct path.
+- Default `ports = []` means all TCP ports: TLS on non-standard ports (games,
+  apps) is covered too; QUIC (UDP 443) blocking stays.
+- Tray: closing the window hides it to the notification area while the DPI
+  engine and DNS service keep running in the background. Tray icon click or
+  «Показать окно» restores the window; the menu can toggle the bypass and
+  «Выход» stops everything and restores system DNS. A hidden Win32 window gets
+  no WM_PAINT, so the tray listener shows the window with `ShowWindow` to wake
+  the egui loop before processing the command.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.

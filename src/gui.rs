@@ -6,6 +6,51 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+/// Commands produced by the tray icon and its menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayCommand {
+    Show,
+    Toggle,
+    Quit,
+}
+
+/// Minimal Win32 helpers for the tray: a hidden window receives no WM_PAINT
+/// messages, so the egui loop sleeps until the window is shown again. The
+/// tray listener thread shows the main window with `ShowWindow` and then
+/// asks egui for a repaint.
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class: *const u16, title: *const u16) -> *mut c_void;
+        fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    }
+
+    /// Make the main window visible (called from the tray listener thread).
+    pub fn show_main_window() {
+        let class: Vec<u16> = "Window Class\0".encode_utf16().collect();
+        let title: Vec<u16> = "Obscura Local\0".encode_utf16().collect();
+        unsafe {
+            let hwnd = FindWindowW(class.as_ptr(), title.as_ptr());
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, 5); // SW_SHOW
+                SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win {
+    pub fn show_main_window() {}
+}
+
 use crate::config::Config;
 use crate::diagnostics::{ConnectivityReport, Diagnostics, DomainReport, ProbeState};
 use crate::dns;
@@ -91,6 +136,86 @@ fn apply_theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+/// Create the notification-area icon with its menu. Returns `None` when the
+/// icon cannot be created (the app then keeps the normal close behaviour).
+fn build_tray() -> Option<TrayIcon> {
+    let bytes = include_bytes!("../assets/icons/obscura-local.ico");
+    let directory = ico::IconDir::read(std::io::Cursor::new(&bytes[..])).ok()?;
+    let entry = directory
+        .entries()
+        .iter()
+        .max_by_key(|entry| entry.width())?;
+    let image = entry.decode().ok()?;
+    let icon =
+        tray_icon::Icon::from_rgba(image.rgba_data().to_vec(), image.width(), image.height())
+            .ok()?;
+    let menu = Menu::new();
+    let show = MenuItem::with_id("show", "Показать окно", true, None);
+    let toggle = MenuItem::with_id("toggle", "Включить / выключить обход DPI", true, None);
+    let quit = MenuItem::with_id("quit", "Выход", true, None);
+    menu.append(&show).ok()?;
+    menu.append(&toggle).ok()?;
+    menu.append(&PredefinedMenuItem::separator()).ok()?;
+    menu.append(&quit).ok()?;
+    TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("Obscura Local — обход DPI")
+        .with_icon(icon)
+        .build()
+        .ok()
+}
+
+/// Forward tray icon clicks and menu selections to the application and wake
+/// the egui loop, so tray actions work even while the window is hidden.
+fn spawn_tray_listener(tx: mpsc::Sender<TrayCommand>, ctx: egui::Context, logger: Logger) {
+    let menu_tx = tx.clone();
+    let menu_ctx = ctx.clone();
+    let menu_log = logger.clone();
+    std::thread::Builder::new()
+        .name("tray-menu".to_string())
+        .spawn(move || loop {
+            let Ok(event) = MenuEvent::receiver().recv() else {
+                return;
+            };
+            let command = match event.id().as_ref() {
+                "show" => TrayCommand::Show,
+                "toggle" => TrayCommand::Toggle,
+                "quit" => TrayCommand::Quit,
+                _ => continue,
+            };
+            menu_log.info(format!("Трей: пункт меню {command:?}"));
+            if menu_tx.send(command).is_err() {
+                return;
+            }
+            // A hidden window gets no paint events, so wake the egui loop by
+            // showing the window first; `poll_tray` then does the real work.
+            win::show_main_window();
+            menu_ctx.request_repaint();
+        })
+        .ok();
+    std::thread::Builder::new()
+        .name("tray-click".to_string())
+        .spawn(move || loop {
+            let Ok(event) = TrayIconEvent::receiver().recv() else {
+                return;
+            };
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                logger.info("Трей: клик по иконке");
+                if tx.send(TrayCommand::Show).is_err() {
+                    return;
+                }
+                win::show_main_window();
+                ctx.request_repaint();
+            }
+        })
+        .ok();
+}
+
 pub fn run(config_path: Option<PathBuf>) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -104,7 +229,10 @@ pub fn run(config_path: Option<PathBuf>) -> Result<()> {
         options,
         Box::new(move |cc| {
             apply_theme(&cc.egui_ctx);
-            Ok(Box::new(ObscuraApp::new(config_path.clone())))
+            Ok(Box::new(ObscuraApp::new(
+                config_path.clone(),
+                cc.egui_ctx.clone(),
+            )))
         }),
     )
     .map_err(|e| anyhow::anyhow!("GUI error: {e:?}"))
@@ -151,10 +279,13 @@ struct ObscuraApp {
     dpi_ports_text: String,
     dpi_hosts_text: String,
     dpi_message: String,
+    tray: Option<TrayIcon>,
+    tray_rx: mpsc::Receiver<TrayCommand>,
+    quitting: bool,
 }
 
 impl ObscuraApp {
-    fn new(config_path: Option<PathBuf>) -> Self {
+    fn new(config_path: Option<PathBuf>, egui_ctx: egui::Context) -> Self {
         let path = Config::resolve_path(config_path.as_deref());
         let config = Config::load(&path).unwrap_or_default();
         let logger = Logger::new(512);
@@ -172,6 +303,13 @@ impl ObscuraApp {
             .collect::<Vec<_>>()
             .join(", ");
         let dpi_hosts_text = config.dpi.hosts.join("\n");
+        let tray = build_tray();
+        let (tray_tx, tray_rx) = mpsc::channel();
+        if tray.is_some() {
+            spawn_tray_listener(tray_tx, egui_ctx, logger.clone());
+        } else {
+            logger.warn("Трей недоступен: не удалось создать иконку в области уведомлений");
+        }
         Self {
             config,
             config_path: path,
@@ -199,6 +337,9 @@ impl ObscuraApp {
             dpi_ports_text,
             dpi_hosts_text,
             dpi_message: String::new(),
+            tray,
+            tray_rx,
+            quitting: false,
         }
     }
 
@@ -624,9 +765,8 @@ impl ObscuraApp {
             .filter(|value| !value.is_empty())
             .filter_map(|value| value.parse::<u16>().ok())
             .collect();
-        if !ports.is_empty() {
-            self.config.dpi.ports = ports;
-        }
+        // An empty list means every TCP port.
+        self.config.dpi.ports = ports;
         self.config.dpi.hosts = self
             .dpi_hosts_text
             .lines()
@@ -652,6 +792,50 @@ impl ObscuraApp {
                 self.logger.error(self.dpi_message.clone());
             }
         }
+    }
+
+    fn show_window(&self, ctx: &egui::Context) {
+        self.logger.info("Трей: показываю окно");
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Handle tray icon clicks and tray menu events.
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        while let Ok(command) = self.tray_rx.try_recv() {
+            match command {
+                TrayCommand::Show => self.show_window(ctx),
+                TrayCommand::Toggle => {
+                    if self.dpi.is_some() {
+                        self.stop_dpi();
+                    } else {
+                        self.start_dpi();
+                    }
+                }
+                TrayCommand::Quit => self.quit(ctx),
+            }
+        }
+    }
+
+    /// Really exit the application (tray menu "Выход").
+    fn quit(&mut self, _ctx: &egui::Context) {
+        if self.quitting {
+            return;
+        }
+        self.quitting = true;
+        self.logger.info("Выход из приложения по команде из трея");
+        self.stop_dpi();
+        self.stop_service();
+        if self.config.system_dns.restore_on_exit {
+            let manager = self.system_dns_manager();
+            if manager.has_snapshot() {
+                let _ = manager.restore();
+            }
+        }
+        // All resources are released; exit the process directly, like eframe
+        // itself does on a normal window close.
+        std::process::exit(0);
     }
 }
 
@@ -716,6 +900,17 @@ impl eframe::App for ObscuraApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_pending();
         self.refresh_service_state();
+        self.poll_tray(ctx);
+        // The window close button hides the app to the tray while the bypass
+        // keeps running. Use "Выход" in the tray menu to really quit.
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.quitting
+            && self.tray.is_some()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.status = "Свёрнуто в трей — обход продолжает работать".to_string();
+        }
         // Auto-start the DPI bypass once, if enabled in the configuration.
         if !self.dpi_auto_started {
             self.dpi_auto_started = true;
@@ -757,6 +952,18 @@ impl eframe::App for ObscuraApp {
         });
 
         ctx.request_repaint_after(Duration::from_millis(400));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_dpi();
+        self.stop_service();
+        if self.config.system_dns.restore_on_exit {
+            if let Some(manager) = &self.system_dns {
+                if manager.has_snapshot() {
+                    let _ = manager.restore();
+                }
+            }
+        }
     }
 }
 
@@ -909,6 +1116,13 @@ impl ObscuraApp {
                     });
 
                     ui.add_space(16.0);
+                    ui.colored_label(
+                        MUTED,
+                        "Закрытие окна сворачивает программу в трей: обход и DNS-служба \
+                         продолжают работать. Для полного выхода используйте меню \
+                         иконки в трее → «Выход».",
+                    );
+                    ui.add_space(6.0);
                     ui.colored_label(
                         MUTED,
                         "Обход DPI — это не VPN и не обход блокировок по IP: он помогает \
@@ -1183,7 +1397,7 @@ impl ObscuraApp {
                 egui::ComboBox::from_id_salt("dpi-strategy")
                     .selected_text(&self.config.dpi.strategy)
                     .show_ui(ui, |ui| {
-                        for strategy in ["auto", "split", "case", "fake", "none"] {
+                        for strategy in ["auto", "alias", "case", "split", "fake", "none"] {
                             ui.selectable_value(
                                 &mut self.config.dpi.strategy,
                                 strategy.to_string(),
@@ -1193,7 +1407,7 @@ impl ObscuraApp {
                     });
                 ui.end_row();
 
-                ui.label("Порты");
+                ui.label("Порты (пусто — все TCP)");
                 ui.text_edit_singleline(&mut self.dpi_ports_text);
                 ui.end_row();
 
@@ -1229,11 +1443,15 @@ impl ObscuraApp {
         ui.add_space(4.0);
         ui.colored_label(
             MUTED,
-            "Хост проверки — заблокированный сайт (например, www.youtube.com): \
-             в режиме smart по нему решается, нужен ли обход, а в auto — какая \
-             стратегия работает. Стратегия case меняет регистр букв в имени сайта \
-             (WwW.YoUtUbE.CoM) и обходит фильтры, сравнивающие имя с нижним \
-             регистром. Обход действует и на IPv4, и на IPv6.",
+            "В режимах smart и auto для каждого домена (SNI) автоматически \
+             подбирается своя техника: доступные напрямую сайты не трогаются, \
+             для заблокированных по очереди проверяются alias, case и split. \
+             alias заменяет SNI на неизвестное имя той же длины (aaaaaaaaaaa) — \
+             DPI не видит запрещённый домен, а сервер отдаёт сертификат по \
+             умолчанию для этого IP (работает для YouTube, Discord, Cloudflare). \
+             case меняет регистр букв (WwW.YoUtUbE.CoM) — для фильтров, \
+             сравнивающих имя с нижним регистром. Порты: пусто — все TCP-порты \
+             (браузеры, игры, приложения). Обход действует на IPv4 и IPv6.",
         );
         ui.add_space(4.0);
         ui.label("Домены (SNI), по одному на строку. Пусто — все домены:");

@@ -96,15 +96,16 @@ impl Default for DnssecConfig {
 pub struct DpiConfig {
     /// Start the engine automatically when the proxy starts.
     pub enabled: bool,
-    /// `smart` checks the direct path and switches the bypass on only when
-    /// `probe_host` is unreachable directly; `auto` probes strategies and
-    /// keeps the first working one; `manual` uses the configured strategy
-    /// as-is.
+    /// `smart` and `auto` pick a strategy per SNI host automatically: hosts
+    /// reachable directly are left untouched, blocked ones get the first
+    /// working technique (case-mix, alias, split). `manual` uses the
+    /// configured strategy as-is.
     pub mode: String,
-    /// Strategy: `auto`, `split`, `fake`, `none`, optionally with a parameter
-    /// (`split:64`, `fake:2`).
+    /// Strategy for manual mode: `auto`, `split`, `case`, `alias`, `fake`,
+    /// `none`, optionally with a parameter (`split:64`, `fake:2`).
     pub strategy: String,
-    /// Destination ports to inspect (443 and 80 by default).
+    /// Destination ports to inspect. Empty means every TCP port, so browsers,
+    /// games and other apps that use TLS on non-standard ports are covered.
     pub ports: Vec<u16>,
     /// Only modify ClientHello packets whose SNI matches one of these hosts.
     /// Empty means every host.
@@ -130,7 +131,7 @@ impl Default for DpiConfig {
             enabled: true,
             mode: "smart".to_string(),
             strategy: "auto".to_string(),
-            ports: vec![443, 80],
+            ports: Vec::new(),
             hosts: Vec::new(),
             fake_ttl: 1,
             split_position: 48,

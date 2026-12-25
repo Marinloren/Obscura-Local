@@ -1,5 +1,6 @@
 //! DPI engine: orchestration, statistics and the auto-probe selector.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -9,6 +10,7 @@ use anyhow::{Context, Result};
 
 use crate::config::{Config, DpiConfig};
 use crate::dpi::packet;
+use crate::dpi::probe::{self, ProbeKind, ProbePorts};
 use crate::dpi::strategy::{Strategy, StrategyKind};
 use crate::dpi::tls;
 use crate::logging::Logger;
@@ -45,6 +47,8 @@ pub struct EngineConfig {
     /// Drop outgoing QUIC (UDP 443) so browsers fall back to TCP, where the
     /// ClientHello desynchronisation works.
     pub block_quic: bool,
+    /// Pick a strategy per SNI host by probing it (smart and auto modes).
+    pub per_host: bool,
 }
 
 impl EngineConfig {
@@ -56,6 +60,7 @@ impl EngineConfig {
             fake_ttl: config.fake_ttl,
             split_position: config.split_position,
             block_quic: config.block_quic,
+            per_host: !config.mode.eq_ignore_ascii_case("manual"),
         }
     }
 
@@ -106,6 +111,15 @@ pub struct DpiStatus {
     pub stats: Stats,
 }
 
+/// State of the per-host strategy detection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostState {
+    /// A probe is running in the background; packets for the host are held.
+    Probing,
+    /// The strategy chosen for this host.
+    Ready(StrategyKind),
+}
+
 /// The running DPI engine.
 pub struct Engine {
     config: EngineConfig,
@@ -114,6 +128,14 @@ pub struct Engine {
     stop: Arc<AtomicBool>,
     /// When false the engine only counts packets and passes them through.
     active: Arc<AtomicBool>,
+    logger: Logger,
+    /// Local ports of in-flight TLS probes: their packets pass untouched, so
+    /// a probe can complete while the engine keeps processing the queue.
+    probe_ports: ProbePorts,
+    /// Strategy chosen for each SNI host (lower-case) in per-host mode.
+    host_cache: Arc<Mutex<HashMap<String, HostState>>>,
+    /// ClientHello packets held while the strategy for their host is probed.
+    pending: Mutex<Vec<(String, Packet)>>,
 }
 
 impl Engine {
@@ -123,6 +145,8 @@ impl Engine {
         stats: Arc<Mutex<Stats>>,
         stop: Arc<AtomicBool>,
         active: Arc<AtomicBool>,
+        logger: Logger,
+        probe_ports: ProbePorts,
     ) -> Self {
         Self {
             config,
@@ -130,7 +154,116 @@ impl Engine {
             stats,
             stop,
             active,
+            logger,
+            probe_ports,
+            host_cache: Arc::new(Mutex::new(HashMap::new())),
+            pending: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Strategy for this ClientHello, or `None` when the host is being probed
+    /// and the packet has been held until the decision is made.
+    ///
+    /// In per-host mode the first ClientHello for a new SNI starts a
+    /// background TLS probe (direct path, then alias, case, split); the
+    /// result is cached for the host. The engine loop keeps running, so the
+    /// probe's own packets (marked by their local port) pass untouched.
+    fn effective_strategy(
+        &self,
+        client_hello: &tls::ClientHello,
+        packet: &Packet,
+    ) -> Option<StrategyKind> {
+        if !self.config.per_host {
+            return Some(self.config.strategy.kind);
+        }
+        let Some(sni) = &client_hello.sni else {
+            return Some(self.config.strategy.kind);
+        };
+        let key = sni.to_ascii_lowercase();
+        let state = self
+            .host_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).copied());
+        match state {
+            Some(HostState::Ready(kind)) => Some(kind),
+            Some(HostState::Probing) => {
+                self.hold(&key, packet);
+                None
+            }
+            None => {
+                if let Ok(mut cache) = self.host_cache.lock() {
+                    cache.insert(key.clone(), HostState::Probing);
+                }
+                self.hold(&key, packet);
+                self.spawn_probe(key, sni.clone());
+                None
+            }
+        }
+    }
+
+    /// Hold a packet until the strategy for its host is known.
+    fn hold(&self, key: &str, packet: &Packet) {
+        if let Ok(mut pending) = self.pending.lock() {
+            // Bound the queue: the browser retransmits the ClientHello anyway.
+            if pending.len() >= 64 {
+                pending.remove(0);
+            }
+            pending.push((key.to_string(), packet.clone()));
+        }
+    }
+
+    /// Run the TLS probe for one host in the background and cache the result.
+    fn spawn_probe(&self, key: String, sni: String) {
+        let cache = Arc::clone(&self.host_cache);
+        let logger = self.logger.clone();
+        let ports = Arc::clone(&self.probe_ports);
+        let _ = std::thread::Builder::new()
+            .name("dpi-probe".to_string())
+            .spawn(move || {
+                let kind = detect_host_strategy(&sni, &logger, &ports);
+                if let Ok(mut cache) = cache.lock() {
+                    cache.insert(key, HostState::Ready(kind));
+                }
+            });
+    }
+
+    /// Send packets that waited for their host's probe decision, once it is
+    /// known. Called for every received packet; the browser's TCP
+    /// retransmission guarantees a wake-up shortly after the probe finishes.
+    fn flush_pending(&self) {
+        let ready: Vec<(Packet, StrategyKind)> = {
+            let Ok(mut pending) = self.pending.lock() else {
+                return;
+            };
+            let Ok(cache) = self.host_cache.lock() else {
+                return;
+            };
+            let mut ready = Vec::new();
+            let mut rest = Vec::with_capacity(pending.len());
+            for (key, packet) in pending.drain(..) {
+                match cache.get(&key) {
+                    Some(HostState::Ready(kind)) => ready.push((packet, *kind)),
+                    _ => rest.push((key, packet)),
+                }
+            }
+            *pending = rest;
+            ready
+        };
+        for (packet, kind) in ready {
+            if kind == StrategyKind::None {
+                self.pass(&packet);
+            } else {
+                self.apply(kind, &packet);
+            }
+        }
+    }
+
+    fn is_probe_port(&self, port: u16) -> bool {
+        self.probe_ports
+            .lock()
+            .map(|ports| ports.contains(&port))
+            .unwrap_or(false)
     }
 
     /// Process packets until stopped or the backend is shut down.
@@ -139,6 +272,7 @@ impl Engine {
             let Some(packet) = self.backend.recv() else {
                 break;
             };
+            self.flush_pending();
             self.process(&packet);
         }
     }
@@ -202,6 +336,13 @@ impl Engine {
             self.pass(packet);
             return;
         };
+        // Packets of our own TLS probes pass untouched: the engine keeps
+        // running while a probe is in flight, and the probe must see the real
+        // path and the modified ClientHello rustls built for it.
+        if self.is_probe_port(tcp.src_port) {
+            self.pass(packet);
+            return;
+        }
         if !self.config.ports.is_empty() && !self.config.ports.contains(&tcp.dst_port) {
             self.pass(packet);
             return;
@@ -224,12 +365,54 @@ impl Engine {
             self.pass(packet);
             return;
         }
-        if !self.config.strategy.is_active() {
+        // In per-host mode a new host is probed in the background and this
+        // packet is held until the decision is ready (see `flush_pending`).
+        let Some(kind) = self.effective_strategy(&client_hello, packet) else {
+            return;
+        };
+        if kind == StrategyKind::None {
             self.pass(packet);
             return;
         }
+        self.apply(kind, packet);
+    }
 
-        match self.config.strategy.kind {
+    /// Apply a concrete strategy to a TLS ClientHello packet.
+    fn apply(&self, kind: StrategyKind, packet: &Packet) {
+        let Some(version) = packet::ip_version(&packet.data) else {
+            self.pass(packet);
+            return;
+        };
+        let header_len = match version {
+            4 => match packet::parse_ipv4(&packet.data) {
+                Some(ip) => (ip.ihl as usize) * 4,
+                None => {
+                    self.pass(packet);
+                    return;
+                }
+            },
+            6 => 40,
+            _ => {
+                self.pass(packet);
+                return;
+            }
+        };
+        let Some(tcp) = packet::parse_tcp(&packet.data, header_len) else {
+            self.pass(packet);
+            return;
+        };
+        let payload_offset = header_len + (tcp.data_offset as usize) * 4;
+        if payload_offset >= packet.data.len() {
+            self.pass(packet);
+            return;
+        }
+        let payload = &packet.data[payload_offset..];
+        let Some(client_hello) = tls::parse_client_hello(payload) else {
+            self.pass(packet);
+            return;
+        };
+
+        match kind {
             StrategyKind::Split => {
                 // Position 0 means automatic: split inside the SNI host name.
                 let position = if self.config.strategy.position == 0 {
@@ -273,25 +456,32 @@ impl Engine {
                     }
                 }
             }
-            StrategyKind::Case => match tls::mixed_case_sni(&packet.data, &client_hello) {
-                Some(modified) => {
-                    match self.backend.send(&Packet {
-                        data: modified,
-                        addr: packet.addr.clone(),
-                    }) {
-                        Ok(()) => self.bump(|stats| stats.packets_modified += 1),
-                        Err(_) => {
-                            // The modified copy was not sent: keep the original.
-                            self.bump(|stats| stats.errors += 1);
-                            self.pass(packet);
+            StrategyKind::Case | StrategyKind::Alias => {
+                let modified = if kind == StrategyKind::Case {
+                    tls::mixed_case_sni(&packet.data, &client_hello)
+                } else {
+                    tls::alias_sni(&packet.data, &client_hello)
+                };
+                match modified {
+                    Some(modified) => {
+                        match self.backend.send(&Packet {
+                            data: modified,
+                            addr: packet.addr.clone(),
+                        }) {
+                            Ok(()) => self.bump(|stats| stats.packets_modified += 1),
+                            Err(_) => {
+                                // The modified copy was not sent: keep the original.
+                                self.bump(|stats| stats.errors += 1);
+                                self.pass(packet);
+                            }
                         }
                     }
+                    None => {
+                        self.bump(|stats| stats.errors += 1);
+                        self.pass(packet);
+                    }
                 }
-                None => {
-                    self.bump(|stats| stats.errors += 1);
-                    self.pass(packet);
-                }
-            },
+            }
             StrategyKind::Fake => {
                 // Send the fake low-TTL packet first, then the real one.
                 if let Some(fake) = tls::fake_ttl(&packet.data, self.config.fake_ttl) {
@@ -369,58 +559,49 @@ pub struct DpiController {
 }
 
 impl DpiController {
-    /// Start the engine with the configured strategy.
+    /// Start the engine.
     ///
-    /// * `auto` / `manual` — probe strategies when configured and modify
-    ///   packets right away.
-    /// * `smart` — first check whether `probe_host` is reachable directly.
-    ///   If it is, the engine starts paused and only counts packets; if it is
-    ///   not, the bypass is enabled and a working strategy is picked. A
-    ///   monitor thread re-checks the direct path periodically and switches
-    ///   the bypass on or off automatically.
+    /// * `smart` and `auto` — per-host detection: every new SNI is probed
+    ///   once (direct path, case-mix, alias, split) and the first working
+    ///   strategy is cached for that host. Hosts reachable directly are left
+    ///   untouched, so the bypass works for any blocked service independently.
+    /// * `manual` — use the configured strategy as-is (or pick one globally
+    ///   with `auto` by probing `probe_host`).
     pub fn start(config: &Config, log: Logger) -> Result<Self> {
         let dpi = &config.dpi;
         let smart = dpi.mode.eq_ignore_ascii_case("smart");
+        let manual = dpi.mode.eq_ignore_ascii_case("manual");
         let active = Arc::new(AtomicBool::new(true));
         let direct_available = Arc::new(AtomicBool::new(false));
-        let strategy;
-        // Open the backend first so missing administrator rights or the DLL
-        // are reported immediately, before any network probing.
-        let mut backend = Some(create_backend(dpi)?);
+        let probe_ports = probe::new_probe_ports();
 
+        // In smart mode measure the direct path before the backend is opened:
+        // once WinDivert captures packets, a probe could not reach the network
+        // on its own.
         if smart {
             let direct = probe_host(&dpi.probe_host, Duration::from_millis(dpi.probe_timeout_ms));
             direct_available.store(direct, Ordering::SeqCst);
-            if direct {
-                log.info(format!(
-                    "DPI: {} доступен напрямую — обход не требуется (smart)",
-                    dpi.probe_host
-                ));
-                let configured = Strategy::parse(&dpi.strategy)?;
-                strategy = if matches!(configured.kind, StrategyKind::Auto | StrategyKind::None) {
-                    Strategy::new(StrategyKind::Split)
+            log.info(format!(
+                "DPI: {} {} (smart: автоподбор по домену)",
+                dpi.probe_host,
+                if direct {
+                    "доступен напрямую"
                 } else {
-                    configured
-                };
-                active.store(false, Ordering::SeqCst);
-            } else {
-                log.info(format!(
-                    "DPI: {} недоступен напрямую — включаю обход (smart)",
-                    dpi.probe_host
-                ));
-                backend = None;
-                strategy = resolve_strategy(dpi, &log)?;
-                active.store(true, Ordering::SeqCst);
-            }
-        } else {
-            backend = None;
-            strategy = resolve_strategy(dpi, &log)?;
+                    "недоступен напрямую"
+                }
+            ));
         }
 
-        let backend = match backend {
-            Some(backend) => backend,
-            None => create_backend(dpi)?,
+        // Open the backend now so missing administrator rights or the DLL are
+        // reported immediately.
+        let backend = create_backend(dpi)?;
+
+        let strategy = if manual {
+            resolve_strategy(dpi, &log)?
+        } else {
+            Strategy::new(StrategyKind::Auto)
         };
+
         let stats = Arc::new(Mutex::new(Stats::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let mut engine = Engine::new(
@@ -429,6 +610,8 @@ impl DpiController {
             Arc::clone(&stats),
             Arc::clone(&stop),
             Arc::clone(&active),
+            log.clone(),
+            Arc::clone(&probe_ports),
         );
         let handle = std::thread::Builder::new()
             .name("dpi-engine".to_string())
@@ -438,10 +621,10 @@ impl DpiController {
         let monitor_handle = if smart {
             spawn_monitor(
                 dpi,
-                Arc::clone(&active),
                 Arc::clone(&direct_available),
                 Arc::clone(&stop),
                 log.clone(),
+                probe_ports,
             )
         } else {
             None
@@ -503,18 +686,16 @@ impl DpiController {
     }
 }
 
-/// Periodically re-check the path and toggle the bypass (smart mode).
-///
-/// While the bypass is active the probe goes through the engine, so traffic
-/// is not interrupted: a successful probe confirms the bypass still works.
-/// Only when that probe fails (or when the bypass is already off) is the
-/// direct path measured and the bypass switched off or on.
+/// Periodically re-check whether `probe_host` is reachable directly and
+/// update the status flag. The engine itself stays active: per-host detection
+/// decides what to do for every SNI, so a reachable probe host does not
+/// disable the bypass for other blocked services.
 fn spawn_monitor(
     dpi: &DpiConfig,
-    active: Arc<AtomicBool>,
     direct_available: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     log: Logger,
+    probe_ports: ProbePorts,
 ) -> Option<JoinHandle<()>> {
     let host = dpi.probe_host.clone();
     let timeout = Duration::from_millis(dpi.probe_timeout_ms);
@@ -533,46 +714,20 @@ fn spawn_monitor(
             if stop.load(Ordering::SeqCst) {
                 return;
             }
-
-            if active.load(Ordering::SeqCst) {
-                // Bypass is on: the probe goes through the engine and checks
-                // that the strategy still works end-to-end.
-                if probe_host(&host, timeout) {
-                    direct_available.store(false, Ordering::SeqCst);
-                    continue;
-                }
-                // The bypass probe failed; measure the direct path briefly.
-                active.store(false, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(250));
-                let direct_now = probe_host(&host, timeout);
-                direct_available.store(direct_now, Ordering::SeqCst);
-                if stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                if direct_now {
-                    log.info(format!(
-                        "DPI: {host} снова доступен напрямую — обход выключен"
-                    ));
-                    active.store(false, Ordering::SeqCst);
-                } else {
-                    log.warn(format!(
-                        "DPI: {host} недоступен и через обход — проверьте сеть или блокировку по IP"
-                    ));
-                    active.store(true, Ordering::SeqCst);
-                }
-            } else {
-                // Bypass is off: the probe measures the direct path.
-                let direct_now = probe_host(&host, timeout);
-                direct_available.store(direct_now, Ordering::SeqCst);
-                if stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                if !direct_now {
-                    log.info(format!(
-                        "DPI: {host} недоступен напрямую — обход включён"
-                    ));
-                    active.store(true, Ordering::SeqCst);
-                }
+            // The probe's packets are marked by their local port, so the
+            // engine passes them untouched: this measures the real direct path
+            // even while the bypass is active.
+            let direct_now = probe::probe(&host, ProbeKind::None, timeout, &probe_ports);
+            let previous = direct_available.swap(direct_now, Ordering::SeqCst);
+            if previous != direct_now {
+                log.info(format!(
+                    "DPI: {host} {}",
+                    if direct_now {
+                        "снова доступен напрямую"
+                    } else {
+                        "недоступен напрямую — обход по домену включён"
+                    }
+                ));
             }
         })
         .ok()
@@ -584,14 +739,42 @@ impl Drop for DpiController {
     }
 }
 
-/// Resolve the strategy to use, running the auto-probe when needed.
+/// Resolve the strategy to use in manual mode, running the global auto-probe
+/// when the configured strategy is `auto`.
 fn resolve_strategy(dpi: &DpiConfig, log: &Logger) -> Result<Strategy> {
     let requested = Strategy::parse(&dpi.strategy)?;
-    if dpi.mode.eq_ignore_ascii_case("auto") || requested.kind == StrategyKind::Auto {
+    if requested.kind == StrategyKind::Auto {
         log.info("DPI: auto mode, probing strategies");
         return auto_select(dpi, log);
     }
     Ok(requested)
+}
+
+/// Pick a strategy for one SNI host by probing it.
+///
+/// First the direct path is tested: hosts that are not blocked are left
+/// untouched. Then the candidate techniques are tried in order and the first
+/// one that completes a valid TLS handshake (with a certificate matching the
+/// original host) is cached and used for every ClientHello to this host.
+fn detect_host_strategy(sni: &str, log: &Logger, ports: &ProbePorts) -> StrategyKind {
+    let timeout = Duration::from_millis(700);
+    if probe::probe(sni, ProbeKind::None, timeout, ports) {
+        log.info(format!("DPI: {sni} — прямой доступ, без обхода"));
+        return StrategyKind::None;
+    }
+    for kind in [StrategyKind::Alias, StrategyKind::Case, StrategyKind::Split] {
+        if probe::probe(sni, ProbeKind::from(kind), timeout, ports) {
+            log.info(format!(
+                "DPI: {sni} — выбрана стратегия: {}",
+                Strategy::new(kind).describe()
+            ));
+            return kind;
+        }
+    }
+    log.warn(format!(
+        "DPI: {sni} — ни одна стратегия не прошла проверку, применяю смену регистра"
+    ));
+    StrategyKind::Case
 }
 
 /// Try each strategy from [`Strategy::auto_order`] until one works.
@@ -629,12 +812,18 @@ fn try_strategy(dpi: &DpiConfig, strategy: Strategy, log: &Logger) -> Result<boo
     let stats = Arc::new(Mutex::new(Stats::default()));
     let stop = Arc::new(AtomicBool::new(false));
     let active = Arc::new(AtomicBool::new(true));
+    let mut engine_config = EngineConfig::from(dpi, strategy);
+    // The global auto-selector compares concrete strategies, so it must not
+    // run per-host detection on top of them.
+    engine_config.per_host = false;
     let mut engine = Engine::new(
-        EngineConfig::from(dpi, strategy),
+        engine_config,
         Arc::clone(&backend),
         Arc::clone(&stats),
         Arc::clone(&stop),
         active,
+        log.clone(),
+        probe::new_probe_ports(),
     );
     let handle = std::thread::spawn(move || engine.run());
 
@@ -722,6 +911,9 @@ mod tests {
     fn config() -> DpiConfig {
         DpiConfig {
             ports: vec![443],
+            // Unit tests must not touch the network: manual mode skips the
+            // per-host TLS probes.
+            mode: "manual".to_string(),
             ..Default::default()
         }
     }
@@ -811,6 +1003,8 @@ mod tests {
             Arc::clone(&stats),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
         );
         engine.process(&Packet {
             data: original.clone(),
@@ -844,6 +1038,8 @@ mod tests {
             Arc::new(Mutex::new(Stats::default())),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
         );
         engine.process(&Packet {
             data: original.clone(),
@@ -852,5 +1048,137 @@ mod tests {
         let sent = backend.sent.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0], original, "packet for a host outside the list must pass unchanged");
+    }
+
+    #[test]
+    fn alias_strategy_replaces_sni_with_a_same_length_name() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = Arc::new(RecordingBackend {
+            sent: Mutex::new(Vec::new()),
+        });
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let mut dpi = config();
+        dpi.mode = "manual".to_string();
+        let engine = Engine::new(
+            EngineConfig::from(&dpi, Strategy::new(StrategyKind::Alias)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::clone(&stats),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        engine.process(&Packet {
+            data: original.clone(),
+            addr: vec![0u8; 64],
+        });
+
+        let sent = backend.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].len(), original.len());
+        let parsed = tls::parse_client_hello(&sent[0][40..]).expect("still a client hello");
+        assert_eq!(parsed.sni.as_deref(), Some("aaaaaaaaaaaaaaa"));
+        assert_eq!(parsed.sni_len, Some(15));
+        let stats = stats.lock().unwrap();
+        assert_eq!(stats.packets_modified, 1);
+        assert_eq!(stats.errors, 0);
+    }
+
+    #[test]
+    fn per_host_mode_uses_the_cached_decision() {
+        let payload = tls::tests::real_client_hello();
+        let backend = Arc::new(RecordingBackend {
+            sent: Mutex::new(Vec::new()),
+        });
+        let mut dpi = config();
+        dpi.mode = "smart".to_string();
+        let engine = Engine::new(
+            EngineConfig::from(&dpi, Strategy::new(StrategyKind::Auto)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        assert!(engine.config.per_host);
+        // Pre-seed the cache so the test does not depend on the network.
+        engine
+            .host_cache
+            .lock()
+            .unwrap()
+            .insert(
+                "www.youtube.com".to_string(),
+                HostState::Ready(StrategyKind::Alias),
+            );
+        let packet = Packet {
+            data: ipv4_packet(&payload),
+            addr: vec![0u8; 64],
+        };
+        let kind = engine.effective_strategy(
+            &tls::parse_client_hello(&payload).expect("client hello"),
+            &packet,
+        );
+        assert_eq!(kind, Some(StrategyKind::Alias));
+    }
+
+    #[test]
+    fn manual_mode_uses_the_configured_strategy() {
+        let payload = tls::tests::real_client_hello();
+        let backend = Arc::new(RecordingBackend {
+            sent: Mutex::new(Vec::new()),
+        });
+        let mut dpi = config();
+        dpi.mode = "manual".to_string();
+        let engine = Engine::new(
+            EngineConfig::from(&dpi, Strategy::new(StrategyKind::Case)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        assert!(!engine.config.per_host);
+        let packet = Packet {
+            data: ipv4_packet(&payload),
+            addr: vec![0u8; 64],
+        };
+        let kind = engine.effective_strategy(
+            &tls::parse_client_hello(&payload).expect("client hello"),
+            &packet,
+        );
+        assert_eq!(kind, Some(StrategyKind::Case));
+    }
+
+    #[test]
+    fn probe_packets_pass_untouched() {
+        // A packet whose source port belongs to an in-flight probe must pass
+        // unmodified, even if it carries a ClientHello.
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = Arc::new(RecordingBackend {
+            sent: Mutex::new(Vec::new()),
+        });
+        let probe_ports = probe::new_probe_ports();
+        // ipv4_packet uses source port 52000.
+        probe_ports.lock().unwrap().insert(52000);
+        let engine = Engine::new(
+            EngineConfig::from(&config(), Strategy::new(StrategyKind::Alias)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe_ports,
+        );
+        engine.process(&Packet {
+            data: original.clone(),
+            addr: vec![0u8; 64],
+        });
+        let sent = backend.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0], original, "probe packets must not be modified");
     }
 }

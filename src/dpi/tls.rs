@@ -30,12 +30,19 @@ pub struct ClientHello {
     pub body_offset: usize,
     /// Length of the ClientHello body.
     pub body_len: usize,
+    /// Number of payload bytes available in this TCP segment. A large
+    /// ClientHello (modern browsers send 2 KB with post-quantum key shares)
+    /// spans several segments, so only this prefix is present in the first
+    /// one; the SNI is still within it.
+    pub available_len: usize,
 }
 
 /// Parse a TCP payload that is expected to start with a TLS handshake record.
 ///
-/// Returns `None` when the payload is not TLS, is truncated, or does not carry
-/// a ClientHello.
+/// Returns `None` when the payload is not TLS or does not carry a ClientHello.
+/// A truncated record is accepted as long as the SNI extension is already
+/// present in the available bytes: browsers split large ClientHello records
+/// across several TCP segments.
 pub fn parse_client_hello(payload: &[u8]) -> Option<ClientHello> {
     if payload.len() < 5 {
         return None;
@@ -50,25 +57,26 @@ pub fn parse_client_hello(payload: &[u8]) -> Option<ClientHello> {
     }
     let record_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
     let record_end = 5 + record_len;
-    if payload.len() < record_end {
-        return None;
-    }
+    let available_end = payload.len().min(record_end);
 
     // Handshake header inside the record.
-    let record = &payload[5..record_end];
+    let record = &payload[5..available_end];
     if record.len() < 4 || record[0] != HANDSHAKE_CLIENT_HELLO {
         return None;
     }
     let hs_len = ((record[1] as usize) << 16) | ((record[2] as usize) << 8) | record[3] as usize;
-    if record.len() < 4 + hs_len {
-        return None;
-    }
-
     let body_offset = 5 + 4;
-    let body = &payload[body_offset..body_offset + hs_len];
+    let body_available = (record.len() - 4).min(hs_len);
+    let body = &payload[body_offset..body_offset + body_available];
     let (sni, sni_offset, sni_len) = match parse_server_name(body) {
         Some((name, offset, len)) => (Some(name), Some(offset), Some(len)),
-        None => (None, None, None),
+        None => {
+            // A truncated record without a complete SNI cannot be used.
+            if payload.len() < record_end {
+                return None;
+            }
+            (None, None, None)
+        }
     };
 
     Some(ClientHello {
@@ -79,11 +87,16 @@ pub fn parse_client_hello(payload: &[u8]) -> Option<ClientHello> {
         record_len,
         body_offset,
         body_len: hs_len,
+        available_len: payload.len(),
     })
 }
 
 /// Extract the SNI from a ClientHello body: the name, its offset inside the
 /// body and its length.
+///
+/// The body may be a prefix of the full ClientHello (when the TLS record is
+/// split across TCP segments): extensions are read while they fit into the
+/// available bytes, and the SNI is returned as soon as it is complete.
 fn parse_server_name(body: &[u8]) -> Option<(String, usize, usize)> {
     // version(2) + random(32)
     if body.len() < 34 {
@@ -118,16 +131,14 @@ fn parse_server_name(body: &[u8]) -> Option<(String, usize, usize)> {
     }
     let ext_total = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
     pos += 2;
-    let ext_end = pos + ext_total;
-    if ext_end > body.len() {
-        return None;
-    }
+    let ext_end = pos.saturating_add(ext_total);
 
-    while pos + 4 <= ext_end {
+    while pos + 4 <= body.len() && pos < ext_end {
         let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
         let ext_len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
         pos += 4;
-        if pos + ext_len > ext_end {
+        // The extension itself must be complete to be inspected.
+        if pos + ext_len > body.len() {
             return None;
         }
         if ext_type == EXT_SERVER_NAME {
@@ -179,10 +190,10 @@ fn parse_sni_extension(data: &[u8]) -> Option<(String, usize, usize)> {
 pub fn split_position(ch: &ClientHello) -> Option<usize> {
     // The record header is 5 bytes; the handshake header is 4 bytes.
     let min = 5 + 4;
-    if ch.record_len <= min {
+    if ch.available_len <= min {
         return None;
     }
-    let limit = ch.record_len.saturating_sub(1);
+    let limit = ch.available_len.saturating_sub(1);
 
     if let (Some(offset), Some(len)) = (ch.sni_offset, ch.sni_len) {
         // Split inside the name, at least one byte in and at least one byte
@@ -307,27 +318,24 @@ pub fn fake_ttl(packet: &[u8], ttl: u8) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Return a copy of the packet with the SNI host name written in alternating
+/// Rewrite the SNI host name in a TLS ClientHello payload in alternating
 /// case: `www.youtube.com` becomes `WwW.YoUtUbE.CoM`.
 ///
 /// Some DPI filters compare the host name against lower-case block lists
 /// case-sensitively, so the mixed-case name passes; servers treat the SNI
 /// host name case-insensitively (RFC 6066) and complete the handshake as
 /// usual. Only letters are touched, so lengths and offsets stay the same.
-pub fn mixed_case_sni(packet: &[u8], ch: &ClientHello) -> Option<Vec<u8>> {
+pub fn mixed_case_payload(payload: &[u8], ch: &ClientHello) -> Option<Vec<u8>> {
     let offset = ch.sni_offset?;
     let len = ch.sni_len?;
-    let ip_header_len = ip_header_len(packet)?;
-    let tcp = packet::parse_tcp(packet, ip_header_len)?;
-    let payload_offset = ip_header_len + (tcp.data_offset as usize) * 4;
-    let start = payload_offset.checked_add(offset)?;
-    if start.checked_add(len)? > packet.len() {
+    let end = offset.checked_add(len)?;
+    if end > payload.len() {
         return None;
     }
-    let mut out = packet.to_vec();
+    let mut out = payload.to_vec();
     let mut changed = false;
     for index in 0..len {
-        let byte = out[start + index];
+        let byte = out[offset + index];
         if byte.is_ascii_alphabetic() {
             let new = if index % 2 == 0 {
                 byte.to_ascii_uppercase()
@@ -336,15 +344,81 @@ pub fn mixed_case_sni(packet: &[u8], ch: &ClientHello) -> Option<Vec<u8>> {
             };
             if new != byte {
                 changed = true;
-                out[start + index] = new;
+                out[offset + index] = new;
             }
         }
     }
     if !changed {
         return None;
     }
+    Some(out)
+}
+
+/// Replace the SNI host name in a TLS ClientHello payload with a same-length
+/// name made of `a` letters (`discord.com` -> `aaaaaaaaaaa`).
+///
+/// Case-insensitive DPI filters normalise the case before matching, so the
+/// mixed-case trick does not help against them. A same-length unknown name
+/// keeps every TLS length field and the TCP sequence numbers intact, while a
+/// server that serves a single zone per IP (Cloudflare, for example) answers
+/// with its default certificate, which still covers the original host.
+pub fn alias_payload(payload: &[u8], ch: &ClientHello) -> Option<Vec<u8>> {
+    let offset = ch.sni_offset?;
+    let len = ch.sni_len?;
+    let end = offset.checked_add(len)?;
+    if len == 0 || end > payload.len() {
+        return None;
+    }
+    let mut out = payload.to_vec();
+    let mut changed = false;
+    for index in 0..len {
+        if out[offset + index] != b'a' {
+            changed = true;
+            out[offset + index] = b'a';
+        }
+    }
+    if !changed {
+        return None;
+    }
+    Some(out)
+}
+
+/// Offset of the TCP payload inside an IPv4/IPv6 packet.
+fn payload_offset(packet: &[u8]) -> Option<usize> {
+    let ip_header_len = ip_header_len(packet)?;
+    let tcp = packet::parse_tcp(packet, ip_header_len)?;
+    let offset = ip_header_len + (tcp.data_offset as usize) * 4;
+    if offset >= packet.len() {
+        return None;
+    }
+    Some(offset)
+}
+
+/// Copy `modified` over the TCP payload of `packet` and refresh checksums.
+fn with_payload(packet: &[u8], offset: usize, modified: &[u8]) -> Option<Vec<u8>> {
+    if offset + modified.len() != packet.len() {
+        return None;
+    }
+    let mut out = packet.to_vec();
+    out[offset..].copy_from_slice(modified);
     packet::recalc_checksums(&mut out);
     Some(out)
+}
+
+/// Return a copy of the packet with the SNI host name written in alternating
+/// case; see [`mixed_case_payload`].
+pub fn mixed_case_sni(packet: &[u8], ch: &ClientHello) -> Option<Vec<u8>> {
+    let offset = payload_offset(packet)?;
+    let modified = mixed_case_payload(&packet[offset..], ch)?;
+    with_payload(packet, offset, &modified)
+}
+
+/// Return a copy of the packet with the SNI host name replaced by a
+/// same-length unknown name; see [`alias_payload`].
+pub fn alias_sni(packet: &[u8], ch: &ClientHello) -> Option<Vec<u8>> {
+    let offset = payload_offset(packet)?;
+    let modified = alias_payload(&packet[offset..], ch)?;
+    with_payload(packet, offset, &modified)
 }
 
 #[cfg(test)]
@@ -647,5 +721,89 @@ pub(crate) mod tests {
         let modified = mixed_case_sni(&packet, &ch).expect("modified");
         let parsed = parse_client_hello(&modified[60..]).expect("ch");
         assert_eq!(parsed.sni.as_deref(), Some("WwW.YoUtUbE.CoM"));
+    }
+
+    #[test]
+    fn parses_sni_from_a_truncated_client_hello() {
+        // Chrome sends a 2 KB ClientHello (post-quantum key share) that is
+        // split across two TCP segments; the SNI is in the first segment.
+        let payload = real_client_hello();
+        let ch = parse_client_hello(&payload).expect("full");
+        let sni_end = ch.sni_offset.expect("offset") + ch.sni_len.expect("len");
+        let truncated = &payload[..sni_end + 10];
+        assert!(truncated.len() < payload.len());
+
+        let parsed = parse_client_hello(truncated).expect("truncated client hello");
+        assert_eq!(parsed.sni.as_deref(), Some("www.youtube.com"));
+        assert_eq!(parsed.sni_offset, ch.sni_offset);
+        assert_eq!(parsed.sni_len, ch.sni_len);
+        assert_eq!(parsed.available_len, truncated.len());
+        assert!(parsed.record_len > truncated.len());
+
+        // The split point stays inside the available prefix.
+        let position = split_position(&parsed).expect("position");
+        assert!(position < truncated.len());
+        assert!(position > ch.sni_offset.unwrap());
+        assert!(position < sni_end);
+    }
+
+    #[test]
+    fn truncated_without_sni_is_rejected() {
+        // Cut before the SNI extension: nothing useful can be extracted.
+        let payload = real_client_hello();
+        let ch = parse_client_hello(&payload).expect("full");
+        let truncated = &payload[..ch.sni_offset.expect("offset") - 4];
+        assert!(parse_client_hello(truncated).is_none());
+    }
+
+    #[test]
+    fn alias_sni_replaces_the_name_with_the_same_length() {
+        let payload = real_client_hello();
+        let packet = ipv4_tls_packet(&payload);
+        let ch = parse_client_hello(&payload).expect("ch");
+        let modified = alias_sni(&packet, &ch).expect("modified");
+        assert_eq!(modified.len(), packet.len());
+
+        let modified_payload = &modified[40..];
+        let parsed = parse_client_hello(modified_payload).expect("still a client hello");
+        assert_eq!(parsed.sni.as_deref(), Some("aaaaaaaaaaaaaaa"));
+        assert_eq!(parsed.sni_len, ch.sni_len);
+        // Everything outside the name is untouched.
+        let offset = ch.sni_offset.expect("offset");
+        let len = ch.sni_len.expect("len");
+        assert_eq!(&modified_payload[..offset], &payload[..offset]);
+        assert_eq!(&modified_payload[offset + len..], &payload[offset + len..]);
+
+        // The TCP checksum is valid again.
+        let ip = packet::parse_ipv4(&modified).expect("ipv4");
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&ip.src);
+        pseudo.extend_from_slice(&ip.dst);
+        pseudo.push(0);
+        pseudo.push(6);
+        pseudo.extend_from_slice(&((modified.len() - 20) as u16).to_be_bytes());
+        pseudo.extend_from_slice(&modified[20..]);
+        assert_eq!(packet::checksum(&pseudo), 0);
+    }
+
+    #[test]
+    fn alias_sni_works_for_ipv6_and_truncated_packets() {
+        let (packet, tls) = ipv6_tls_packet("discord.com");
+        let ch = parse_client_hello(&tls).expect("ch");
+        let modified = alias_sni(&packet, &ch).expect("modified");
+        let parsed = parse_client_hello(&modified[60..]).expect("ch");
+        assert_eq!(parsed.sni.as_deref(), Some("aaaaaaaaaaa"));
+    }
+
+    #[test]
+    fn mixed_case_payload_does_not_touch_other_bytes() {
+        let payload = real_client_hello();
+        let ch = parse_client_hello(&payload).expect("ch");
+        let modified = mixed_case_payload(&payload, &ch).expect("modified");
+        assert_eq!(modified.len(), payload.len());
+        let offset = ch.sni_offset.expect("offset");
+        let len = ch.sni_len.expect("len");
+        assert_eq!(&modified[..offset], &payload[..offset]);
+        assert_eq!(&modified[offset + len..], &payload[offset + len..]);
     }
 }

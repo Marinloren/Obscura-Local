@@ -9,6 +9,9 @@ pub enum StrategyKind {
     Split,
     /// Rewrite the SNI host name in alternating case (WwW.YoUtUbE.CoM).
     Case,
+    /// Replace the SNI host name with an unknown name of the same length
+    /// (`discord.com` -> `aaaaaaaaaaa`).
+    Alias,
     /// Send a fake low-TTL packet before the real one.
     Fake,
     /// Do not modify anything.
@@ -47,6 +50,7 @@ impl Strategy {
             "auto" => StrategyKind::Auto,
             "split" | "split2" => StrategyKind::Split,
             "case" | "sni-case" | "snicase" | "mix" | "mixed" => StrategyKind::Case,
+            "alias" | "sni-alias" | "replace" | "anon" => StrategyKind::Alias,
             "fake" | "fakedata" => StrategyKind::Fake,
             "none" | "off" => StrategyKind::None,
             other => anyhow::bail!("unknown dpi strategy '{other}'"),
@@ -68,7 +72,7 @@ impl Strategy {
     /// Human readable description shown in the UI and logs.
     pub fn describe(self) -> String {
         match self.kind {
-            StrategyKind::Auto => "Автоподбор работающей стратегии".to_string(),
+            StrategyKind::Auto => "Автоподбор стратегии для каждого домена".to_string(),
             StrategyKind::Split if self.position == 0 => {
                 "Разделение ClientHello внутри имени хоста (SNI)".to_string()
             }
@@ -76,12 +80,14 @@ impl Strategy {
                 format!("Разделение ClientHello на два сегмента (позиция {})", self.position)
             }
             StrategyKind::Case => "Смена регистра SNI (WwW.YoUtUbE.CoM)".to_string(),
+            StrategyKind::Alias => "Подмена SNI на неизвестное имя той же длины".to_string(),
             StrategyKind::Fake => format!("Фиктивный пакет с TTL={}", self.ttl),
             StrategyKind::None => "Без модификации пакетов".to_string(),
         }
     }
 
     /// Whether this strategy modifies TLS ClientHello packets at all.
+    #[allow(dead_code)]
     pub fn is_active(self) -> bool {
         !matches!(self.kind, StrategyKind::None)
     }
@@ -90,12 +96,17 @@ impl Strategy {
     pub fn auto_order() -> Vec<Strategy> {
         vec![
             Strategy {
-                kind: StrategyKind::Split,
+                kind: StrategyKind::Alias,
                 position: 0,
                 ttl: 1,
             },
             Strategy {
                 kind: StrategyKind::Case,
+                position: 0,
+                ttl: 1,
+            },
+            Strategy {
+                kind: StrategyKind::Split,
                 position: 0,
                 ttl: 1,
             },
@@ -133,6 +144,8 @@ mod tests {
         assert_eq!(Strategy::parse("SPLIT").unwrap().kind, StrategyKind::Split);
         assert_eq!(Strategy::parse("case").unwrap().kind, StrategyKind::Case);
         assert_eq!(Strategy::parse("sni-case").unwrap().kind, StrategyKind::Case);
+        assert_eq!(Strategy::parse("alias").unwrap().kind, StrategyKind::Alias);
+        assert_eq!(Strategy::parse("sni-alias").unwrap().kind, StrategyKind::Alias);
         assert_eq!(Strategy::parse("fake").unwrap().kind, StrategyKind::Fake);
         assert_eq!(Strategy::parse("none").unwrap().kind, StrategyKind::None);
     }
