@@ -7,6 +7,8 @@ pub enum StrategyKind {
     Auto,
     /// Split the ClientHello across two TCP segments.
     Split,
+    /// Rewrite the SNI host name in alternating case (WwW.YoUtUbE.CoM).
+    Case,
     /// Send a fake low-TTL packet before the real one.
     Fake,
     /// Do not modify anything.
@@ -44,6 +46,7 @@ impl Strategy {
         let kind = match name.to_ascii_lowercase().as_str() {
             "auto" => StrategyKind::Auto,
             "split" | "split2" => StrategyKind::Split,
+            "case" | "sni-case" | "snicase" | "mix" | "mixed" => StrategyKind::Case,
             "fake" | "fakedata" => StrategyKind::Fake,
             "none" | "off" => StrategyKind::None,
             other => anyhow::bail!("unknown dpi strategy '{other}'"),
@@ -72,6 +75,7 @@ impl Strategy {
             StrategyKind::Split => {
                 format!("Разделение ClientHello на два сегмента (позиция {})", self.position)
             }
+            StrategyKind::Case => "Смена регистра SNI (WwW.YoUtUbE.CoM)".to_string(),
             StrategyKind::Fake => format!("Фиктивный пакет с TTL={}", self.ttl),
             StrategyKind::None => "Без модификации пакетов".to_string(),
         }
@@ -87,6 +91,11 @@ impl Strategy {
         vec![
             Strategy {
                 kind: StrategyKind::Split,
+                position: 0,
+                ttl: 1,
+            },
+            Strategy {
+                kind: StrategyKind::Case,
                 position: 0,
                 ttl: 1,
             },
@@ -122,6 +131,8 @@ mod tests {
     fn parses_bare_kinds() {
         assert_eq!(Strategy::parse("auto").unwrap().kind, StrategyKind::Auto);
         assert_eq!(Strategy::parse("SPLIT").unwrap().kind, StrategyKind::Split);
+        assert_eq!(Strategy::parse("case").unwrap().kind, StrategyKind::Case);
+        assert_eq!(Strategy::parse("sni-case").unwrap().kind, StrategyKind::Case);
         assert_eq!(Strategy::parse("fake").unwrap().kind, StrategyKind::Fake);
         assert_eq!(Strategy::parse("none").unwrap().kind, StrategyKind::None);
     }

@@ -68,11 +68,33 @@
   packet is re-injected and the error is counted instead of stalling.
 - CLI `dpi status`/`dpi test` show the smart state and direct availability.
 
+## 1.4.0 — case-mix SNI bypass, admin manifest, console-less GUI (released)
+- Network diagnostics without VPN confirmed the block: TCP connect to
+  `www.youtube.com` succeeds, TLS handshake times out for every `youtube.com`
+  name regardless of IP (SNI filtering). Splitting ClientHello (even with
+  delays) and TLS-record fragmentation did not help; **changing the case of
+  the SNI host name** (`WwW.YoUtUbE.CoM`) passes — the filter matches the
+  lower-case name case-sensitively, while servers treat SNI case-insensitively
+  (RFC 6066) and complete the handshake with a valid certificate.
+- New `case` strategy (aliases `sni-case`, `mix`, `mixed`): rewrites letters of
+  the SNI host name in alternating case, recalculates the TCP checksum, works
+  for IPv4 and IPv6; added to `auto_order` right after `split`.
+- Release builds embed a `requireAdministrator` manifest: the app always asks
+  for elevation (UAC). The manifest is applied only to release builds, so
+  `cargo test` still runs from a normal terminal.
+- Release builds use the Windows GUI subsystem: no console window. CLI commands
+  attach to the parent console (`AttachConsole`) and keep printing output.
+- GUI redesigned: the home page has one large round button that turns the DPI
+  bypass on/off and shows its state; the tiles under it open «Настройки»,
+  «DNS» (service + system DNS), «Диагностика» and «Журнал». DPI parameters
+  moved to «Настройки»; saving them restarts a running engine.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.
 - Optional DNS-over-QUIC upstream.
-- More DPI strategies (fragment, oob) and per-host strategy overrides.
+- More DPI strategies (fragment, oob), case-mix combined with split, and
+  per-host strategy overrides.
 
 ## Not promised
 No local-only design can provide a remote egress route or guarantee bypass of

@@ -273,6 +273,25 @@ impl Engine {
                     }
                 }
             }
+            StrategyKind::Case => match tls::mixed_case_sni(&packet.data, &client_hello) {
+                Some(modified) => {
+                    match self.backend.send(&Packet {
+                        data: modified,
+                        addr: packet.addr.clone(),
+                    }) {
+                        Ok(()) => self.bump(|stats| stats.packets_modified += 1),
+                        Err(_) => {
+                            // The modified copy was not sent: keep the original.
+                            self.bump(|stats| stats.errors += 1);
+                            self.pass(packet);
+                        }
+                    }
+                }
+                None => {
+                    self.bump(|stats| stats.errors += 1);
+                    self.pass(packet);
+                }
+            },
             StrategyKind::Fake => {
                 // Send the fake low-TTL packet first, then the real one.
                 if let Some(fake) = tls::fake_ttl(&packet.data, self.config.fake_ttl) {
@@ -741,5 +760,97 @@ mod tests {
         let strategy = Strategy::parse("split:64").unwrap();
         let engine = EngineConfig::from(&config(), strategy);
         assert_eq!(engine.strategy.position, 64);
+    }
+
+    /// Backend that records every packet the engine sends back.
+    struct RecordingBackend {
+        sent: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl Backend for RecordingBackend {
+        fn recv(&self) -> Option<Packet> {
+            None
+        }
+
+        fn send(&self, packet: &Packet) -> Result<()> {
+            self.sent.lock().unwrap().push(packet.data.clone());
+            Ok(())
+        }
+
+        fn shutdown(&self) {}
+    }
+
+    fn ipv4_packet(payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0u8; 40 + payload.len()];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&((20 + 20 + payload.len()) as u16).to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 6;
+        packet[12..16].copy_from_slice(&[192, 168, 0, 2]);
+        packet[16..20].copy_from_slice(&[142, 251, 157, 4]);
+        packet[20..22].copy_from_slice(&52000u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&443u16.to_be_bytes());
+        packet[24..28].copy_from_slice(&1000u32.to_be_bytes());
+        packet[32] = 0x50;
+        packet[33] = (packet::Tcp::PSH | packet::Tcp::ACK) as u8;
+        packet[40..].copy_from_slice(payload);
+        packet
+    }
+
+    #[test]
+    fn case_strategy_rewrites_sni_and_replaces_the_original() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = Arc::new(RecordingBackend {
+            sent: Mutex::new(Vec::new()),
+        });
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let engine = Engine::new(
+            EngineConfig::from(&config(), Strategy::new(StrategyKind::Case)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::clone(&stats),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        engine.process(&Packet {
+            data: original.clone(),
+            addr: vec![0u8; 64],
+        });
+
+        let sent = backend.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "the original must be replaced by the modified copy");
+        assert_eq!(sent[0].len(), original.len());
+        let parsed = tls::parse_client_hello(&sent[0][40..]).expect("still a client hello");
+        assert_eq!(parsed.sni.as_deref(), Some("WwW.YoUtUbE.CoM"));
+        let stats = stats.lock().unwrap();
+        assert_eq!(stats.client_hellos, 1);
+        assert_eq!(stats.packets_modified, 1);
+        assert_eq!(stats.packets_passed, 0);
+        assert_eq!(stats.errors, 0);
+    }
+
+    #[test]
+    fn case_strategy_keeps_hosts_outside_the_list_untouched() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = Arc::new(RecordingBackend {
+            sent: Mutex::new(Vec::new()),
+        });
+        let mut dpi = config();
+        dpi.hosts = vec!["example.com".to_string()];
+        let engine = Engine::new(
+            EngineConfig::from(&dpi, Strategy::new(StrategyKind::Case)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        engine.process(&Packet {
+            data: original.clone(),
+            addr: vec![0u8; 64],
+        });
+        let sent = backend.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0], original, "packet for a host outside the list must pass unchanged");
     }
 }

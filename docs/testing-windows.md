@@ -127,6 +127,36 @@ unit-тесты (`sysdns.rs`): сериализация снимка, опред
 - При ошибке `WinDivertSend` для первого сегмента оригинальный пакет терялся
   и соединение зависало; теперь оригинал возвращается, а ошибка считается.
 
+## v1.4.0: обход case-mix SNI, админ-манифест, панель без консоли
+
+Проверка без VPN (до этого проверки шли под VPN и были невалидны):
+
+| Проверка | Результат |
+| --- | --- |
+| DNS `www.youtube.com` | IPv4 `142.251.15x.4` и IPv6 `2001:4860:...` |
+| TCP connect к `www.youtube.com`, `youtube.com`, `i.ytimg.com` | OK, 0.02–0.04 с (блокировка не по IP) |
+| TLS handshake (`www.youtube.com`, `youtube.com`, `m.youtube.com`, `music.youtube.com`) | Timeout ~6 с — фильтрация по SNI |
+| TLS handshake `www.google.com`, `www.gstatic.com`, `i.ytimg.com` | OK, TLSv1.3 |
+| IP YouTube + SNI `www.google.com` | Ответ сервера получен (блокировка именно по имени) |
+| IP Google + SNI `www.youtube.com` | Timeout (блокировка не зависит от IP) |
+| Split ClientHello (`@40`, `@130`, задержки 100/300 мс, внутри SNI) | Timeout — DPI собирает TCP-поток |
+| Фрагментация TLS-записи (1–2 разреза) | Timeout |
+| **Смена регистра SNI** (`WwW.YoUtUbE.CoM`) | **TLS OK TLSv1.3, сертификат валиден** для всех проверенных доменов YouTube |
+| `cargo test --workspace` | 103 passed, 0 failed |
+| Манифест release-exe (`mt.exe -inputresource:...;#1`) | `requestedExecutionLevel level="requireAdministrator"` |
+| `cargo test` из обычного терминала | работает: манифест встраивается только в release (`/d OBSCURA_REQUIRE_ADMIN`) |
+| GUI (debug-сборка) | заглавная: круглая кнопка, плитки «Настройки / DNS / Диагностика / Журнал», статус и счётчики |
+| Release-сборка | собирается без предупреждений, GUI-подсистема (без консоли) |
+
+Найденные и исправленные ограничения:
+
+- Split внутри SNI не обходит DPI, собирающий TCP-поток; добавлена стратегия
+  `case` (чередование регистра букв SNI), проверенная на реальном TLS.
+- Манифест `requireAdministrator`, встроенный во все сборки, ломал `cargo test`
+  (os error 740) — манифест встраивается только в release.
+- Старая вкладка «Обход DPI» убрана: управление вынесено на заглавную
+  страницу одной круглой кнопкой, параметры — в «Настройки».
+
 ## Ограничения прогона
 
 - Windows 10 и Windows 11 не проверялись на отдельных чистых установках;

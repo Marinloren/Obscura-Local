@@ -7,6 +7,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/icons/obscura-local.ico");
     println!("cargo:rerun-if-changed=packaging/windows/obscura.rc");
+    println!("cargo:rerun-if-changed=packaging/windows/obscura.manifest");
+    println!("cargo:rerun-if-env-changed=PROFILE");
 
     let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     println!("cargo:rustc-env=OBSCURA_VERSION={version}");
@@ -90,6 +92,12 @@ fn compile_resource(rc: &PathBuf) {
     // winres.h and the headers it pulls in.
     let mut command = std::process::Command::new(rc);
     command.current_dir(&manifest_dir).arg("/nologo");
+    // Release builds always require administrator rights: the DPI bypass opens
+    // a WinDivert handle, which needs elevation. Debug and test builds keep
+    // running without UAC so `cargo test` works from a normal terminal.
+    if env::var("PROFILE").unwrap_or_default() == "release" {
+        command.arg("/d").arg("OBSCURA_REQUIRE_ADMIN");
+    }
     if let Some(dir) = sdk_include_dir() {
         for relative in ["um", "shared", "winrt"] {
             let candidate = dir.parent().unwrap_or(&dir).join(relative);

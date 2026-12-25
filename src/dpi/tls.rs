@@ -307,8 +307,48 @@ pub fn fake_ttl(packet: &[u8], ttl: u8) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Return a copy of the packet with the SNI host name written in alternating
+/// case: `www.youtube.com` becomes `WwW.YoUtUbE.CoM`.
+///
+/// Some DPI filters compare the host name against lower-case block lists
+/// case-sensitively, so the mixed-case name passes; servers treat the SNI
+/// host name case-insensitively (RFC 6066) and complete the handshake as
+/// usual. Only letters are touched, so lengths and offsets stay the same.
+pub fn mixed_case_sni(packet: &[u8], ch: &ClientHello) -> Option<Vec<u8>> {
+    let offset = ch.sni_offset?;
+    let len = ch.sni_len?;
+    let ip_header_len = ip_header_len(packet)?;
+    let tcp = packet::parse_tcp(packet, ip_header_len)?;
+    let payload_offset = ip_header_len + (tcp.data_offset as usize) * 4;
+    let start = payload_offset.checked_add(offset)?;
+    if start.checked_add(len)? > packet.len() {
+        return None;
+    }
+    let mut out = packet.to_vec();
+    let mut changed = false;
+    for index in 0..len {
+        let byte = out[start + index];
+        if byte.is_ascii_alphabetic() {
+            let new = if index % 2 == 0 {
+                byte.to_ascii_uppercase()
+            } else {
+                byte.to_ascii_lowercase()
+            };
+            if new != byte {
+                changed = true;
+                out[start + index] = new;
+            }
+        }
+    }
+    if !changed {
+        return None;
+    }
+    packet::recalc_checksums(&mut out);
+    Some(out)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Build a TCP payload carrying a ClientHello for `sni`.
@@ -369,7 +409,7 @@ mod tests {
     }
 
     /// Real ClientHello captured from a Windows TLS client for www.youtube.com.
-    fn real_client_hello() -> Vec<u8> {
+    pub(crate) fn real_client_hello() -> Vec<u8> {
         let hex: String = [
             "16030300bb010000b703036b2bca66f968b50d10e96cd41396d87ba59f06a92b",
             "aea9669c4eb26085cd6db600002ac02cc02bc030c02f009f009ec024c023c028",
@@ -548,5 +588,64 @@ mod tests {
         assert_eq!(fake[7], 1);
         let ip = packet::parse_ipv6(&fake).expect("ipv6");
         assert_eq!(ip.hop_limit, 1);
+    }
+
+    /// Build an IPv4+TCP packet around a payload.
+    fn ipv4_tls_packet(payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0u8; 40 + payload.len()];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&((20 + 20 + payload.len()) as u16).to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 6;
+        packet[12..16].copy_from_slice(&[192, 168, 0, 2]);
+        packet[16..20].copy_from_slice(&[142, 251, 157, 4]);
+        packet[20..22].copy_from_slice(&52000u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&443u16.to_be_bytes());
+        packet[24..28].copy_from_slice(&1000u32.to_be_bytes());
+        packet[32] = 0x50;
+        packet[33] = (Tcp::PSH | Tcp::ACK) as u8;
+        packet[40..].copy_from_slice(payload);
+        packet
+    }
+
+    #[test]
+    fn mixed_case_sni_changes_only_letters() {
+        let payload = real_client_hello();
+        let packet = ipv4_tls_packet(&payload);
+        let ch = parse_client_hello(&payload).expect("ch");
+        let modified = mixed_case_sni(&packet, &ch).expect("modified");
+        assert_eq!(modified.len(), packet.len());
+
+        let modified_payload = &modified[40..];
+        let parsed = parse_client_hello(modified_payload).expect("still a client hello");
+        let sni = parsed.sni.expect("sni");
+        assert_eq!(sni, "WwW.YoUtUbE.CoM");
+        assert!(sni.eq_ignore_ascii_case("www.youtube.com"));
+        assert_ne!(sni, "www.youtube.com");
+        // Everything outside the name is untouched.
+        let offset = ch.sni_offset.expect("offset");
+        let len = ch.sni_len.expect("len");
+        assert_eq!(&modified_payload[..offset], &payload[..offset]);
+        assert_eq!(&modified_payload[offset + len..], &payload[offset + len..]);
+
+        // The TCP checksum is valid again.
+        let ip = packet::parse_ipv4(&modified).expect("ipv4");
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&ip.src);
+        pseudo.extend_from_slice(&ip.dst);
+        pseudo.push(0);
+        pseudo.push(6);
+        pseudo.extend_from_slice(&((modified.len() - 20) as u16).to_be_bytes());
+        pseudo.extend_from_slice(&modified[20..]);
+        assert_eq!(packet::checksum(&pseudo), 0);
+    }
+
+    #[test]
+    fn mixed_case_sni_works_for_ipv6() {
+        let (packet, tls) = ipv6_tls_packet("www.youtube.com");
+        let ch = parse_client_hello(&tls).expect("ch");
+        let modified = mixed_case_sni(&packet, &ch).expect("modified");
+        let parsed = parse_client_hello(&modified[60..]).expect("ch");
+        assert_eq!(parsed.sni.as_deref(), Some("WwW.YoUtUbE.CoM"));
     }
 }

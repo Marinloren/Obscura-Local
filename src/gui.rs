@@ -16,13 +16,16 @@ use crate::server::Running;
 use crate::sysdns::{ApplyResult, LeakReport, SystemDns, Watchdog};
 use crate::validation::{self, DnssecMode, ValidationStatus, Validator};
 
-const TABS: [&str; 6] = [
-    "Обзор",
-    "Настройки",
-    "Диагностика",
-    "Системный DNS",
-    "Обход DPI",
-    "Журнал",
+/// Page titles: 0 is the home page with the round bypass button, the rest are
+/// sub-pages opened from the tiles under it.
+const PAGES: [&str; 5] = ["", "Настройки", "Диагностика", "DNS", "Журнал"];
+
+/// Navigation tiles shown under the round button on the home page.
+const NAV: [(&str, usize, &str); 4] = [
+    ("Настройки", 1, "DNS и обход DPI"),
+    ("DNS", 3, "Служба и системный DNS"),
+    ("Диагностика", 2, "Домен, резолверы, DNSSEC"),
+    ("Журнал", 4, "События приложения"),
 ];
 
 // Palette: near-black background with a violet accent.
@@ -635,12 +638,77 @@ impl ObscuraApp {
             Ok(()) => {
                 self.dpi_message = format!("Настройки сохранены в {}", self.config_path.display());
                 self.status = self.dpi_message.clone();
+                self.logger.info(self.dpi_message.clone());
+                // Apply the new parameters immediately: restart the engine if
+                // it is running so the changes take effect without a manual
+                // stop/start.
+                if self.dpi.is_some() {
+                    self.stop_dpi();
+                    self.start_dpi();
+                }
             }
             Err(error) => {
                 self.dpi_message = format!("Ошибка сохранения: {error}");
                 self.logger.error(self.dpi_message.clone());
             }
         }
+    }
+}
+
+/// Draw a large round toggle button. Returns true when it was clicked.
+fn round_toggle_button(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    fill: egui::Color32,
+    hover: egui::Color32,
+    enabled: bool,
+) -> bool {
+    let radius = 96.0_f32;
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(
+        egui::Vec2::new(radius * 2.0, radius * 2.0),
+        sense,
+    );
+    let hovered = enabled && response.hovered();
+    let color = if hovered { hover } else { fill };
+    let painter = ui.painter();
+    // Soft outer ring and a subtle inner edge.
+    painter.circle_stroke(
+        rect.center(),
+        radius + 6.0,
+        egui::Stroke::new(2.0_f32, color.gamma_multiply(0.35)),
+    );
+    painter.circle_filled(rect.center(), radius, color);
+    painter.circle_stroke(
+        rect.center(),
+        radius,
+        egui::Stroke::new(1.5_f32, color.gamma_multiply(1.25)),
+    );
+    painter.text(
+        rect.center() + egui::Vec2::new(0.0, -10.0),
+        egui::Align2::CENTER_CENTER,
+        title,
+        egui::FontId::proportional(20.0),
+        egui::Color32::WHITE,
+    );
+    painter.text(
+        rect.center() + egui::Vec2::new(0.0, 16.0),
+        egui::Align2::CENTER_CENTER,
+        subtitle,
+        egui::FontId::proportional(12.5),
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200),
+    );
+    if enabled {
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+    } else {
+        false
     }
 }
 
@@ -656,16 +724,23 @@ impl eframe::App for ObscuraApp {
             }
         }
 
-        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                for (index, title) in TABS.iter().enumerate() {
-                    let selected = self.tab == index;
-                    if ui.selectable_label(selected, *title).clicked() {
-                        self.tab = index;
+        if self.tab != 0 {
+            let title = PAGES.get(self.tab).copied().unwrap_or("");
+            egui::TopBottomPanel::top("nav").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("← На главную").clicked() {
+                        self.tab = 0;
                     }
-                }
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(title)
+                            .strong()
+                            .size(16.0)
+                            .color(TEXT),
+                    );
+                });
             });
-        });
+        }
         egui::TopBottomPanel::bottom("status-bar").show(ctx, |ui| {
             ui.add(
                 egui::Label::new(egui::RichText::new(&self.status).color(MUTED))
@@ -674,11 +749,10 @@ impl eframe::App for ObscuraApp {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
-            0 => self.tab_overview(ui),
+            0 => self.tab_home(ui),
             1 => self.tab_settings(ui),
             2 => self.tab_diagnostics(ui),
-            3 => self.tab_system_dns(ui),
-            4 => self.tab_dpi(ui),
+            3 => self.tab_dns(ui),
             _ => self.tab_log(ui),
         });
 
@@ -687,137 +761,300 @@ impl eframe::App for ObscuraApp {
 }
 
 impl ObscuraApp {
-    fn tab_overview(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Obscura Local");
-        ui.label("Локальный DNS-прокси с шифрованием и диагностикой");
-        ui.separator();
+    /// Home page: one large round button controls the DPI bypass, and four
+    /// tiles under it open settings, DNS, diagnostics and the log.
+    fn tab_home(&mut self, ui: &mut egui::Ui) {
+        let dpi_status = self.dpi.as_ref().map(|controller| controller.status());
+        let running = dpi_status.as_ref().map(|s| s.running).unwrap_or(false);
+        let active = dpi_status.as_ref().map(|s| s.active).unwrap_or(false);
 
-        ui.label(format!(
-            "Апстримов в пуле: {} (строгий режим: {})",
-            self.config.resolver.endpoints.len(),
-            if self.config.policy.strict {
-                "включён"
-            } else {
-                "выключен"
-            }
-        ));
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new("Obscura Local")
+                            .size(28.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.label(
+                        egui::RichText::new("Локальный DNS-прокси и обход DPI")
+                            .color(MUTED),
+                    );
+                    ui.add_space(18.0);
 
-        let service_state: (String, bool) = match &self.running {
-            None => ("Остановлена".to_string(), false),
-            Some(handle) => match handle.status() {
-                Ok(addr) => (format!("Работает на {addr}"), true),
-                Err(message) if message == "starting" => ("Запускается…".to_string(), true),
-                Err(message) => (format!("Ошибка: {message}"), false),
-            },
-        };
-        ui.horizontal(|ui| {
-            ui.label("Состояние службы:");
-            ui.colored_label(
-                if service_state.1 {
-                    egui::Color32::LIGHT_GREEN
+                    let (title, subtitle, fill, hover) = if self.dpi_busy {
+                        (
+                            "ПРОВЕРКА…",
+                            "подбор стратегии",
+                            ACCENT.gamma_multiply(0.7),
+                            ACCENT.gamma_multiply(0.7),
+                        )
+                    } else if running && active {
+                        (
+                            "ВЫКЛЮЧИТЬ",
+                            "обход активен",
+                            SUCCESS,
+                            SUCCESS.gamma_multiply(1.15),
+                        )
+                    } else if running {
+                        (
+                            "ВЫКЛЮЧИТЬ",
+                            "прямой доступ",
+                            ACCENT,
+                            ACCENT_HOVER,
+                        )
+                    } else {
+                        ("ВКЛЮЧИТЬ", "обход DPI", ACCENT, ACCENT_HOVER)
+                    };
+                    if round_toggle_button(ui, title, subtitle, fill, hover, !self.dpi_busy) {
+                        if running {
+                            self.stop_dpi();
+                        } else {
+                            self.start_dpi();
+                        }
+                    }
+
+                    ui.add_space(12.0);
+                    let (state_text, state_color) = if self.dpi_busy {
+                        (
+                            "Проверка доступа и подбор стратегии…".to_string(),
+                            ACCENT,
+                        )
+                    } else if running && active {
+                        (
+                            format!(
+                                "Обход активен · {}",
+                                dpi_status
+                                    .as_ref()
+                                    .map(|s| s.strategy.clone())
+                                    .unwrap_or_default()
+                            ),
+                            SUCCESS,
+                        )
+                    } else if running {
+                        (
+                            "Прямой доступ работает — обход не требуется".to_string(),
+                            ACCENT,
+                        )
+                    } else {
+                        ("Обход выключен".to_string(), MUTED)
+                    };
+                    ui.colored_label(
+                        state_color,
+                        egui::RichText::new(state_text).strong().size(15.0),
+                    );
+
+                    if let Some(status) = &dpi_status {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Прямой доступ: {} · ClientHello: {} · изменено: {} · QUIC: {} · ошибок: {}",
+                                if status.direct_available { "есть" } else { "нет" },
+                                status.stats.client_hellos,
+                                status.stats.packets_modified,
+                                status.stats.quic_blocked,
+                                status.stats.errors
+                            ))
+                            .size(13.0)
+                            .color(MUTED),
+                        );
+                        if let Some(error) = &status.error {
+                            ui.colored_label(DANGER, error);
+                        }
+                        if !status.available {
+                            ui.colored_label(DANGER, "WinDivert недоступен");
+                        }
+                    }
+                    if !self.dpi_busy
+                        && !self.dpi_message.is_empty()
+                        && self.dpi_message != "Движок остановлен"
+                    {
+                        ui.add_space(4.0);
+                        ui.colored_label(MUTED, &self.dpi_message);
+                    }
+
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new("Разделы")
+                            .size(13.0)
+                            .color(MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let tile_width = 208.0_f32;
+                        let gap = 10.0_f32;
+                        let total = tile_width * NAV.len() as f32 + gap * (NAV.len() as f32 - 1.0);
+                        let available = ui.available_width();
+                        if available > total {
+                            ui.add_space((available - total) / 2.0);
+                        }
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for (title, target, hint) in NAV {
+                            let button = egui::Button::new(
+                                egui::RichText::new(format!("{title}\n{hint}"))
+                                    .size(13.5)
+                                    .color(TEXT),
+                            )
+                            .fill(SURFACE)
+                            .min_size(egui::Vec2::new(tile_width, 56.0));
+                            if ui.add(button).clicked() {
+                                self.tab = target;
+                            }
+                        }
+                    });
+
+                    ui.add_space(16.0);
+                    ui.colored_label(
+                        MUTED,
+                        "Обход DPI — это не VPN и не обход блокировок по IP: он помогает \
+                         при фильтрации TLS по имени сайта (SNI). Требуются права \
+                         администратора и файлы WinDivert.dll + WinDivert64.sys рядом с exe.",
+                    );
+                    if !backend_available() {
+                        ui.colored_label(
+                            DANGER,
+                            "WinDivert.dll не найден: обход DPI недоступен на этой платформе.",
+                        );
+                    }
+                    ui.add_space(8.0);
+                });
+            });
+    }
+
+    /// DNS page: local DNS service, its metrics and the system DNS settings.
+    fn tab_dns(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.heading("Служба DNS");
+                ui.label(format!(
+                    "Апстримов в пуле: {} (строгий режим: {})",
+                    self.config.resolver.endpoints.len(),
+                    if self.config.policy.strict {
+                        "включён"
+                    } else {
+                        "выключен"
+                    }
+                ));
+
+                let service_state: (String, bool) = match &self.running {
+                    None => ("Остановлена".to_string(), false),
+                    Some(handle) => match handle.status() {
+                        Ok(addr) => (format!("Работает на {addr}"), true),
+                        Err(message) if message == "starting" => ("Запускается…".to_string(), true),
+                        Err(message) => (format!("Ошибка: {message}"), false),
+                    },
+                };
+                ui.horizontal(|ui| {
+                    ui.label("Состояние службы:");
+                    ui.colored_label(
+                        if service_state.1 {
+                            SUCCESS
+                        } else {
+                            DANGER
+                        },
+                        service_state.0,
+                    );
+                });
+                ui.add_space(6.0);
+                let start_button = egui::Button::new(
+                    egui::RichText::new("Запустить DNS")
+                        .size(16.0)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(ACCENT)
+                .min_size(egui::Vec2::new(220.0, 42.0));
+                let stop_button = egui::Button::new(
+                    egui::RichText::new("Остановить")
+                        .size(16.0)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(DANGER)
+                .min_size(egui::Vec2::new(180.0, 42.0));
+                let check_button = egui::Button::new(
+                    egui::RichText::new("Проверить резолверы").size(15.0),
+                )
+                .min_size(egui::Vec2::new(200.0, 42.0));
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(self.running.is_none(), start_button)
+                        .clicked()
+                    {
+                        self.start_service();
+                    }
+                    if ui
+                        .add_enabled(self.running.is_some(), stop_button)
+                        .clicked()
+                    {
+                        self.stop_service();
+                    }
+                    if ui.add(check_button).clicked() {
+                        self.refresh_resolvers();
+                    }
+                });
+                ui.separator();
+
+                if let Some(handle) = self.running.clone() {
+                    let metrics = handle.metrics_snapshot();
+                    egui::Grid::new("metrics").num_columns(2).show(ui, |ui| {
+                        grid_row(ui, "Запросов", &metrics.queries.to_string());
+                        grid_row(ui, "UDP / TCP", &format!("{} / {}", metrics.udp, metrics.tcp));
+                        grid_row(ui, "Кэш: попадания", &format!("{} ({:.0}%)", metrics.cache_hits, metrics.hit_ratio()));
+                        grid_row(ui, "Кэш: записи", &metrics.cache_entries.to_string());
+                        grid_row(
+                            ui,
+                            "Кэш: вытеснено",
+                            &metrics.cache_evictions.to_string(),
+                        );
+                        grid_row(ui, "Ошибок апстрима", &metrics.upstream_errors.to_string());
+                        grid_row(ui, "Отклонено запросов", &(metrics.refused + metrics.invalid).to_string());
+                        grid_row(
+                            ui,
+                            "DNSSEC (secure / insecure / bogus)",
+                            &format!(
+                                "{} / {} / {}",
+                                metrics.dnssec_secure, metrics.dnssec_insecure, metrics.dnssec_bogus
+                            ),
+                        );
+                        grid_row(ui, "Активных запросов", &metrics.active.to_string());
+                        grid_row(
+                            ui,
+                            "Аптайм",
+                            &metrics
+                                .uptime_seconds
+                                .map(format_duration)
+                                .unwrap_or_else(|| "—".to_string()),
+                        );
+                    });
                 } else {
-                    egui::Color32::LIGHT_RED
-                },
-                service_state.0,
-            );
-        });
-        ui.add_space(6.0);
-        let start_button = egui::Button::new(
-            egui::RichText::new("Запустить DNS")
-                .size(16.0)
-                .strong()
-                .color(egui::Color32::WHITE),
-        )
-        .fill(ACCENT)
-        .min_size(egui::Vec2::new(220.0, 42.0));
-        let stop_button = egui::Button::new(
-            egui::RichText::new("Остановить")
-                .size(16.0)
-                .strong()
-                .color(egui::Color32::WHITE),
-        )
-        .fill(DANGER)
-        .min_size(egui::Vec2::new(180.0, 42.0));
-        let check_button = egui::Button::new(
-            egui::RichText::new("Проверить резолверы").size(15.0),
-        )
-        .min_size(egui::Vec2::new(200.0, 42.0));
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(self.running.is_none(), start_button)
-                .clicked()
-            {
-                self.start_service();
-            }
-            if ui
-                .add_enabled(self.running.is_some(), stop_button)
-                .clicked()
-            {
-                self.stop_service();
-            }
-            if ui.add(check_button).clicked() {
-                self.refresh_resolvers();
-            }
-        });
-        ui.separator();
+                    ui.label("Служба не запущена. Нажмите «Запустить DNS».");
+                }
 
-        if let Some(handle) = self.running.clone() {
-            let metrics = handle.metrics_snapshot();
-            egui::Grid::new("metrics").num_columns(2).show(ui, |ui| {
-                grid_row(ui, "Запросов", &metrics.queries.to_string());
-                grid_row(ui, "UDP / TCP", &format!("{} / {}", metrics.udp, metrics.tcp));
-                grid_row(ui, "Кэш: попадания", &format!("{} ({:.0}%)", metrics.cache_hits, metrics.hit_ratio()));
-                grid_row(ui, "Кэш: записи", &metrics.cache_entries.to_string());
-                grid_row(
-                    ui,
-                    "Кэш: вытеснено",
-                    &metrics.cache_evictions.to_string(),
-                );
-                grid_row(ui, "Ошибок апстрима", &metrics.upstream_errors.to_string());
-                grid_row(ui, "Отклонено запросов", &(metrics.refused + metrics.invalid).to_string());
-                grid_row(
-                    ui,
-                    "DNSSEC (secure / insecure / bogus)",
-                    &format!(
-                        "{} / {} / {}",
-                        metrics.dnssec_secure, metrics.dnssec_insecure, metrics.dnssec_bogus
-                    ),
-                );
-                grid_row(ui, "Активных запросов", &metrics.active.to_string());
-                grid_row(
-                    ui,
-                    "Аптайм",
-                    &metrics
-                        .uptime_seconds
-                        .map(format_duration)
-                        .unwrap_or_else(|| "—".to_string()),
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(6.0);
+                self.system_dns_section(ui);
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.colored_label(
+                    MUTED,
+                    "DoH/DoT шифруют только участок до резолвера. Это не VPN: обход блокировок по IP не выполняется.",
                 );
             });
-        } else {
-            ui.label("Служба не запущена. Нажмите «Запустить DNS».");
-        }
-
-        ui.separator();
-        let dpi_running = self.dpi.is_some();
-        ui.horizontal(|ui| {
-            ui.label("Обход DPI:");
-            if dpi_running {
-                ui.colored_label(SUCCESS, egui::RichText::new("включён").strong());
-            } else {
-                ui.colored_label(MUTED, egui::RichText::new("выключен"));
-            }
-            if ui.button("Открыть").clicked() {
-                self.tab = 4;
-            }
-        });
-        ui.separator();
-        ui.colored_label(
-            MUTED,
-            "DoH/DoT шифруют только участок до резолвера. Это не VPN: обход блокировок по IP, SNI или DPI не гарантируется.",
-        );
     }
 
     fn tab_settings(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         ui.heading("Настройки");
         ui.label(&format!("Файл: {}", self.config_path.display()));
         ui.add_space(4.0);
@@ -911,9 +1148,114 @@ impl ObscuraApp {
             if ui.button("Сбросить к значениям по умолчанию").clicked() {
                 self.config = Config::default();
                 self.endpoints_text = self.config.resolver.endpoints.join("\n");
+                self.dpi_ports_text = self
+                    .config
+                    .dpi
+                    .ports
+                    .iter()
+                    .map(|port| port.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.dpi_hosts_text = self.config.dpi.hosts.join("\n");
                 self.status = "Восстановлены значения по умолчанию (не сохранены)".to_string();
             }
         });
+
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.heading("Обход DPI");
+        egui::Grid::new("dpi-settings")
+            .num_columns(2)
+            .spacing([16.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Режим");
+                egui::ComboBox::from_id_salt("dpi-mode")
+                    .selected_text(&self.config.dpi.mode)
+                    .show_ui(ui, |ui| {
+                        for mode in ["smart", "auto", "manual"] {
+                            ui.selectable_value(&mut self.config.dpi.mode, mode.to_string(), mode);
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Стратегия");
+                egui::ComboBox::from_id_salt("dpi-strategy")
+                    .selected_text(&self.config.dpi.strategy)
+                    .show_ui(ui, |ui| {
+                        for strategy in ["auto", "split", "case", "fake", "none"] {
+                            ui.selectable_value(
+                                &mut self.config.dpi.strategy,
+                                strategy.to_string(),
+                                strategy,
+                            );
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Порты");
+                ui.text_edit_singleline(&mut self.dpi_ports_text);
+                ui.end_row();
+
+                ui.label("TTL фиктивного пакета");
+                ui.add(egui::DragValue::new(&mut self.config.dpi.fake_ttl).range(1..=64));
+                ui.end_row();
+
+                ui.label("Позиция разрыва");
+                ui.add(
+                    egui::DragValue::new(&mut self.config.dpi.split_position).range(1..=2048),
+                );
+                ui.end_row();
+
+                ui.label("Хост проверки");
+                ui.text_edit_singleline(&mut self.config.dpi.probe_host);
+                ui.end_row();
+
+                ui.label("Интервал проверки, с");
+                ui.add(
+                    egui::DragValue::new(&mut self.config.dpi.check_interval_seconds)
+                        .range(5..=3600),
+                );
+                ui.end_row();
+
+                ui.label("Блокировать QUIC (UDP 443)");
+                ui.checkbox(
+                    &mut self.config.dpi.block_quic,
+                    "чтобы браузер перешёл на TCP",
+                );
+                ui.end_row();
+            });
+
+        ui.add_space(4.0);
+        ui.colored_label(
+            MUTED,
+            "Хост проверки — заблокированный сайт (например, www.youtube.com): \
+             в режиме smart по нему решается, нужен ли обход, а в auto — какая \
+             стратегия работает. Стратегия case меняет регистр букв в имени сайта \
+             (WwW.YoUtUbE.CoM) и обходит фильтры, сравнивающие имя с нижним \
+             регистром. Обход действует и на IPv4, и на IPv6.",
+        );
+        ui.add_space(4.0);
+        ui.label("Домены (SNI), по одному на строку. Пусто — все домены:");
+        ui.add(
+            egui::TextEdit::multiline(&mut self.dpi_hosts_text)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Сохранить параметры обхода").clicked() {
+                self.save_dpi_config();
+            }
+        });
+        ui.add_space(4.0);
+        ui.colored_label(
+            MUTED,
+            "Сохранение применяется сразу: если обход включён, движок перезапускается \
+             с новыми параметрами.",
+        );
+        ui.add_space(8.0);
+            });
     }
 
     fn tab_diagnostics(&mut self, ui: &mut egui::Ui) {
@@ -1093,7 +1435,7 @@ impl ObscuraApp {
         }
     }
 
-    fn tab_system_dns(&mut self, ui: &mut egui::Ui) {
+    fn system_dns_section(&mut self, ui: &mut egui::Ui) {
         ui.heading("Системный DNS");
         let manager = self.system_dns_manager();
         if !manager.is_supported() {
@@ -1194,226 +1536,6 @@ impl ObscuraApp {
         }
     }
 
-    fn tab_dpi(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        ui.vertical(|ui| {
-            ui.label(
-                egui::RichText::new("Обход DPI")
-                    .size(24.0)
-                    .strong()
-                    .color(TEXT),
-            );
-            ui.label(
-                egui::RichText::new(
-                    "Локальная десинхронизация TLS ClientHello против DPI-фильтрации по SNI",
-                )
-                .color(MUTED),
-            );
-        });
-        ui.add_space(10.0);
-
-        // Main action button.
-        let dpi_status = self.dpi.as_ref().map(|controller| controller.status());
-        let running = dpi_status.as_ref().map(|status| status.running).unwrap_or(false);
-        let active = dpi_status.as_ref().map(|status| status.active).unwrap_or(false);
-        let button = if running {
-            egui::Button::new(
-                egui::RichText::new("Остановить обход DPI")
-                    .size(17.0)
-                    .strong()
-                    .color(egui::Color32::WHITE),
-            )
-            .fill(DANGER)
-            .min_size(egui::Vec2::new(300.0, 46.0))
-        } else {
-            egui::Button::new(
-                egui::RichText::new("Включить обход DPI")
-                    .size(17.0)
-                    .strong()
-                    .color(egui::Color32::WHITE),
-            )
-            .fill(ACCENT)
-            .min_size(egui::Vec2::new(300.0, 46.0))
-        };
-        let enabled = !self.dpi_busy;
-        if ui.add_enabled(enabled, button).clicked() {
-            if running {
-                self.stop_dpi();
-            } else {
-                self.start_dpi();
-            }
-        }
-        if self.dpi_busy {
-            ui.spinner();
-            ui.label("Подбор стратегии…");
-        }
-
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        // Status card.
-        let (state_text, state_color) = if running && active {
-            ("ОБХОД АКТИВЕН", SUCCESS)
-        } else if running {
-            ("ОБХОД НЕ ТРЕБУЕТСЯ (прямой доступ)", ACCENT)
-        } else if self.dpi_busy {
-            ("ПРОВЕРКА", ACCENT)
-        } else {
-            ("ВЫКЛЮЧЕН", MUTED)
-        };
-        ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(14.0, 14.0), egui::Sense::hover());
-            ui.painter()
-                .circle_filled(rect.center(), 7.0, state_color);
-            ui.colored_label(
-                state_color,
-                egui::RichText::new(state_text).strong().size(15.0),
-            );
-        });
-
-        if let Some(status) = &dpi_status {
-            ui.add_space(6.0);
-            egui::Grid::new("dpi-stats").num_columns(2).show(ui, |ui| {
-                stat_row(ui, "Режим", &self.config.dpi.mode);
-                stat_row(ui, "Стратегия", &status.strategy);
-                stat_row(
-                    ui,
-                    "Прямой доступ к хосту пробы",
-                    if status.direct_available { "есть" } else { "недоступен" },
-                );
-                stat_row(ui, "Пакетов просмотрено", &status.stats.packets_seen.to_string());
-                stat_row(ui, "ClientHello найдено", &status.stats.client_hellos.to_string());
-                stat_row(ui, "Изменено пакетов", &status.stats.packets_modified.to_string());
-                stat_row(ui, "QUIC заблокировано", &status.stats.quic_blocked.to_string());
-                stat_row(ui, "Пропущено без изменений", &status.stats.packets_passed.to_string());
-                stat_row(ui, "Ошибок", &status.stats.errors.to_string());
-            });
-            if let Some(error) = &status.error {
-                ui.colored_label(DANGER, error);
-            }
-            if !status.available {
-                ui.colored_label(DANGER, "WinDivert недоступен");
-            }
-        }
-        if !self.dpi_message.is_empty() {
-            ui.add_space(6.0);
-            ui.colored_label(MUTED, &self.dpi_message);
-        }
-
-        ui.add_space(12.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        // Settings.
-        ui.strong("Параметры");
-        ui.add_space(2.0);
-        egui::Grid::new("dpi-settings")
-            .num_columns(2)
-            .spacing([16.0, 8.0])
-            .show(ui, |ui| {
-                ui.label("Режим");
-                egui::ComboBox::from_id_salt("dpi-mode")
-                    .selected_text(&self.config.dpi.mode)
-                    .show_ui(ui, |ui| {
-                        for mode in ["smart", "auto", "manual"] {
-                            ui.selectable_value(&mut self.config.dpi.mode, mode.to_string(), mode);
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Стратегия");
-                egui::ComboBox::from_id_salt("dpi-strategy")
-                    .selected_text(&self.config.dpi.strategy)
-                    .show_ui(ui, |ui| {
-                        for strategy in ["auto", "split", "fake", "none"] {
-                            ui.selectable_value(
-                                &mut self.config.dpi.strategy,
-                                strategy.to_string(),
-                                strategy,
-                            );
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Порты");
-                ui.text_edit_singleline(&mut self.dpi_ports_text);
-                ui.end_row();
-
-                ui.label("TTL фиктивного пакета");
-                ui.add(
-                    egui::DragValue::new(&mut self.config.dpi.fake_ttl)
-                        .range(1..=64),
-                );
-                ui.end_row();
-
-                ui.label("Позиция разрыва");
-                ui.add(
-                    egui::DragValue::new(&mut self.config.dpi.split_position).range(1..=2048),
-                );
-                ui.end_row();
-
-                ui.label("Хост проверки");
-                ui.text_edit_singleline(&mut self.config.dpi.probe_host);
-                ui.end_row();
-
-                ui.label("Интервал проверки, с");
-                ui.add(
-                    egui::DragValue::new(&mut self.config.dpi.check_interval_seconds)
-                        .range(5..=3600),
-                );
-                ui.end_row();
-
-                ui.label("Блокировать QUIC (UDP 443)");
-                ui.checkbox(
-                    &mut self.config.dpi.block_quic,
-                    "чтобы браузер перешёл на TCP",
-                );
-                ui.end_row();
-            });
-
-        ui.add_space(4.0);
-        ui.colored_label(
-            MUTED,
-            "Хост проверки — заблокированный сайт (например, www.youtube.com): \
-             в режиме smart по нему решается, нужен ли обход, а в auto — какая \
-             стратегия работает. Обход действует и на IPv4, и на IPv6.",
-        );
-        ui.add_space(4.0);
-        ui.label("Домены (SNI), по одному на строку. Пусто — все домены:");
-        ui.add(
-            egui::TextEdit::multiline(&mut self.dpi_hosts_text)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY),
-        );
-
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button("Сохранить параметры").clicked() {
-                self.save_dpi_config();
-            }
-            if ui.button("Проверить стратегию").clicked() {
-                self.start_dpi();
-            }
-        });
-
-        ui.add_space(12.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.colored_label(
-            MUTED,
-            "Ограничения: это не VPN и не обход блокировки по IP. Метод помогает только при \
-             фильтрации по SNI/DPI. На Windows требуются права администратора и файлы \
-             WinDivert.dll + WinDivert64.sys рядом с obscura-local.exe.",
-        );
-        if !backend_available() {
-            ui.colored_label(
-                DANGER,
-                "WinDivert.dll не найден: обход DPI недоступен на этой платформе.",
-            );
-        }
-    }
-
     fn tab_log(&mut self, ui: &mut egui::Ui) {
         ui.heading("Журнал");
         ui.horizontal(|ui| {
@@ -1451,11 +1573,6 @@ fn grid_row(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.end_row();
 }
 
-fn stat_row(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.colored_label(MUTED, label);
-    ui.label(egui::RichText::new(value).strong().color(TEXT));
-    ui.end_row();
-}
 
 fn format_duration(seconds: u64) -> String {
     let hours = seconds / 3600;
