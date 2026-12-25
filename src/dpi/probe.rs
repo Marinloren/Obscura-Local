@@ -143,18 +143,61 @@ fn build_hello(
     Some((conn, hello))
 }
 
+/// Strip the URL scheme and trailing slash from a host name.
+fn normalize_host(host: &str) -> &str {
+    host.trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .trim()
+}
+
+/// Resolve `host:443` once. IPv4 addresses are tried first: they are the
+/// common case for blocked hosts and a dead IPv6 address would otherwise eat
+/// the whole fast probe budget. The per-host detector resolves the host once
+/// and shares the result between all candidate probes, so a slow DNS lookup
+/// does not delay dozens of threads.
+pub fn resolve_host(host: &str) -> Vec<SocketAddr> {
+    let host = normalize_host(host);
+    if host.is_empty() {
+        return Vec::new();
+    }
+    let mut addrs: Vec<SocketAddr> = match (host, 443u16).to_socket_addrs() {
+        Ok(addrs) => addrs.collect(),
+        Err(_) => return Vec::new(),
+    };
+    addrs.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 });
+    addrs
+}
+
 /// Run a TLS handshake against `host:443`. The packet engine must apply
 /// `strategy` to the probe's ClientHello (registered via [`ProbePorts`]).
 /// Returns true when the handshake completes and the server certificate is
 /// valid for `host`.
 pub fn probe(host: &str, strategy: Strategy, timeout: Duration, ports: &ProbePorts) -> bool {
-    let host = host
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/')
-        .trim();
+    let host = normalize_host(host);
     if host.is_empty() {
+        return false;
+    }
+    let addrs = resolve_host(host);
+    if addrs.is_empty() {
+        return false;
+    }
+    probe_addrs(host, &addrs, strategy, timeout, ports)
+}
+
+/// Same as [`probe`], but uses pre-resolved addresses. `addrs` may contain
+/// several addresses; each one gets a bounded slice of the overall timeout so
+/// one dead IP cannot consume the whole fast budget.
+pub fn probe_addrs(
+    host: &str,
+    addrs: &[SocketAddr],
+    strategy: Strategy,
+    timeout: Duration,
+    ports: &ProbePorts,
+) -> bool {
+    let host = normalize_host(host);
+    if host.is_empty() || addrs.is_empty() {
         return false;
     }
     let Ok(server_name) = ServerName::try_from(host.to_string()) else {
@@ -163,19 +206,12 @@ pub fn probe(host: &str, strategy: Strategy, timeout: Duration, ports: &ProbePor
     let Some(config) = probe_config() else {
         return false;
     };
-    let addrs: Vec<_> = match (host, 443u16).to_socket_addrs() {
-        Ok(addrs) => addrs.collect(),
-        Err(_) => return false,
-    };
-    if addrs.is_empty() {
-        return false;
-    }
 
     // Per-address budget: the overall timeout may cover several addresses, so
     // one dead IP must not consume the whole budget.
     const ADDR_TIMEOUT: Duration = Duration::from_millis(800);
     let deadline = Instant::now() + timeout;
-    for addr in addrs {
+    for &addr in addrs {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
@@ -305,6 +341,14 @@ mod tests {
             ports.lock().unwrap().is_empty(),
             "the probe port must be removed when the connection ends"
         );
+    }
+
+    #[test]
+    fn normalize_host_strips_scheme_and_trailing_slash() {
+        assert_eq!(normalize_host(" https://www.youtube.com/ "), "www.youtube.com");
+        assert_eq!(normalize_host("http://rr1---sn.googlevideo.com"), "rr1---sn.googlevideo.com");
+        assert_eq!(normalize_host("discord.com"), "discord.com");
+        assert_eq!(normalize_host(""), "");
     }
 
     #[test]

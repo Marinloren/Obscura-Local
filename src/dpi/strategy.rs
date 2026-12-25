@@ -46,6 +46,11 @@ pub enum StrategyKind {
     /// Fake ClientHello with a shifted sequence number, then a disorder split
     /// of the real one.
     FakeBadseqDisorder,
+    /// Split the ClientHello handshake into two TLS records (zapret's
+    /// `tlsrec`): the handshake bytes are unchanged, so the TLS transcript
+    /// stays intact, but a DPI that only parses the first TLS record loses
+    /// the SNI.
+    TlsRec,
     /// Do not modify anything.
     None,
 }
@@ -111,6 +116,7 @@ impl Strategy {
             "fake-badseq-disorder" | "badseq-disorder" | "fake+badseq+disorder" => {
                 StrategyKind::FakeBadseqDisorder
             }
+            "tlsrec" | "tls-rec" | "tlsrecord" => StrategyKind::TlsRec,
             "none" | "off" => StrategyKind::None,
             other => anyhow::bail!("unknown dpi strategy '{other}'"),
         };
@@ -132,7 +138,8 @@ impl Strategy {
                 | StrategyKind::FakeMd5SigSplit
                 | StrategyKind::FakeMd5SigDisorder
                 | StrategyKind::FakeBadseqSplit
-                | StrategyKind::FakeBadseqDisorder => strategy.position = parsed as usize,
+                | StrategyKind::FakeBadseqDisorder
+                | StrategyKind::TlsRec => strategy.position = parsed as usize,
                 StrategyKind::Fake => strategy.ttl = parsed.clamp(1, 255) as u8,
                 _ => {}
             }
@@ -201,6 +208,12 @@ impl Strategy {
             StrategyKind::FakeBadseqDisorder => {
                 "Фейковый ClientHello (badseq) + обратный порядок сегментов".to_string()
             }
+            StrategyKind::TlsRec if self.position == 0 => {
+                "Разбиение ClientHello на две TLS-записи (tlsrec)".to_string()
+            }
+            StrategyKind::TlsRec => {
+                format!("Разбиение ClientHello на две TLS-записи (позиция {})", self.position)
+            }
             StrategyKind::None => "Без модификации пакетов".to_string(),
         }
     }
@@ -221,6 +234,16 @@ impl Strategy {
             },
             Strategy {
                 kind: StrategyKind::FakeBadseqDisorder,
+                position: 2,
+                ttl: 0,
+            },
+            Strategy {
+                kind: StrategyKind::TlsRec,
+                position: 1,
+                ttl: 0,
+            },
+            Strategy {
+                kind: StrategyKind::TlsRec,
                 position: 2,
                 ttl: 0,
             },
@@ -306,6 +329,8 @@ mod tests {
             Strategy::parse("badseq-disorder").unwrap().kind,
             StrategyKind::FakeBadseqDisorder
         );
+        assert_eq!(Strategy::parse("tlsrec").unwrap().kind, StrategyKind::TlsRec);
+        assert_eq!(Strategy::parse("tlsrec:2").unwrap().position, 2);
         assert_eq!(Strategy::parse("none").unwrap().kind, StrategyKind::None);
     }
 

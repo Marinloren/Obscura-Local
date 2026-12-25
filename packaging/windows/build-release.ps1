@@ -130,11 +130,12 @@ Obscura Local $Version — Windows x64
 
 По умолчанию включён универсальный автоподбор (mode = "smart") и автозапуск:
 для каждого нового домена (SNI) движок сам проверяет прямой доступ (250 мс),
-а затем параллельно пробует fake-badseq-split/disorder, fake-md5sig-split/
-disorder, fake-split/disorder, fake-badsum, fake-badseq, fake-md5sig, split2,
-split1, disorder2, disorder1, split, disorder и fake с низким TTL; фейковый
-ClientHello — настоящий TLS 1.3 ClientHello для www.google.com с padding до
-длины настоящего сегмента и 6 повторами. Выбор занимает около секунды, сайты,
+а затем параллельно пробует fake-badseq-split/disorder, tlsrec, fake-md5sig-
+split/disorder, fake-split/disorder, fake-badsum, fake-badseq, fake-md5sig,
+split2, split1, disorder2, disorder1, split, disorder и fake с низким TTL;
+фейковый ClientHello строится из ClientHello самого браузера заменой SNI на
+www.google.com (сохраняется TLS-отпечаток браузера), с padding до длины
+настоящего сегмента и 11 повторами. Выбор занимает около секунды, сайты,
 которые открываются напрямую, не трогаются, а выбранная техника запоминается
 для домена и его базового домена (например, для всех rr*.googlevideo.com).
 Содержимое настоящего ClientHello не меняется, поэтому TLS-рукопожатие

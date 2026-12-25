@@ -239,6 +239,38 @@ pub fn split_segment(packet: &[u8], position: usize) -> Option<(Vec<u8>, Vec<u8>
     Some((first?, second?))
 }
 
+/// Split the first TLS record of a ClientHello into two TLS records at
+/// `position` (a byte offset inside the handshake message, after the 5-byte
+/// record header). The handshake bytes themselves are not changed — only a
+/// second 5-byte TLS record header is inserted — so the TLS transcript stays
+/// intact, while a DPI that only parses the first record loses the SNI
+/// (zapret's `tlsrec`). Returns the new TCP payload.
+pub fn tls_record_split(payload: &[u8], position: usize) -> Option<Vec<u8>> {
+    if payload.len() < 7 || payload[0] != CONTENT_TYPE_HANDSHAKE {
+        return None;
+    }
+    let record_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
+    let record_end = 5usize.checked_add(record_len)?;
+    if record_end > payload.len() || record_len < 2 {
+        return None;
+    }
+    let handshake = &payload[5..record_end];
+    let pos = position.clamp(1, handshake.len() - 1);
+    let (first, second) = handshake.split_at(pos);
+    if first.len() > u16::MAX as usize || second.len() > u16::MAX as usize {
+        return None;
+    }
+    let mut out = Vec::with_capacity(payload.len() + 5 + (payload.len() - record_end));
+    for part in [first, second] {
+        out.extend_from_slice(&[CONTENT_TYPE_HANDSHAKE, payload[1], payload[2]]);
+        out.extend_from_slice(&(part.len() as u16).to_be_bytes());
+        out.extend_from_slice(part);
+    }
+    // Any records after the first one are preserved unchanged.
+    out.extend_from_slice(&payload[record_end..]);
+    Some(out)
+}
+
 /// Length of the IP header (IPv4 IHL or the fixed 40-byte IPv6 header).
 fn ip_header_len(packet: &[u8]) -> Option<usize> {
     match packet::ip_version(packet)? {
@@ -454,6 +486,84 @@ pub fn fake_sni(packet: &[u8], ch: &ClientHello) -> Option<Vec<u8>> {
     let offset = payload_offset(packet)?;
     let modified = fake_sni_payload(&packet[offset..], ch)?;
     with_payload(packet, offset, &modified)
+}
+
+/// Return a copy of a ClientHello payload with the SNI host name replaced by
+/// `new_name` (any length) and every TLS length field recalculated. Unlike
+/// [`fake_sni_payload`] the rest of the ClientHello (cipher suites,
+/// extensions, key share) is preserved, so the fake packet carries the
+/// browser's own TLS fingerprint — exactly what the TSPU expects from a fake
+/// ClientHello for `www.google.com` (zapret's `tls_clienthello_www_google_com`
+/// template). Returns `None` for a malformed or truncated hello.
+pub fn replace_sni_with(payload: &[u8], ch: &ClientHello, new_name: &[u8]) -> Option<Vec<u8>> {
+    let offset = ch.sni_offset?;
+    let len = ch.sni_len?;
+    let end = offset.checked_add(len)?;
+    if len == 0
+        || end > payload.len()
+        || new_name.is_empty()
+        || new_name.len() > u16::MAX as usize
+        || offset < 7
+        || payload.len() < 9
+    {
+        return None;
+    }
+    // server_name extension layout before the name:
+    //   ext_type(2) ext_len(2) list_len(2) name_type(1) name_len(2) name
+    let ext_len = u16::from_be_bytes([payload[offset - 7], payload[offset - 6]]) as usize;
+    let list_len = u16::from_be_bytes([payload[offset - 5], payload[offset - 4]]) as usize;
+    let name_len = u16::from_be_bytes([payload[offset - 2], payload[offset - 1]]) as usize;
+    if name_len != len {
+        return None;
+    }
+    // Walk the body to the extensions length field.
+    let mut pos = 9usize; // record header (5) + handshake header (4)
+    pos += 2 + 32; // legacy version + random
+    let session_id_len = *payload.get(pos)? as usize;
+    pos += 1 + session_id_len;
+    let cipher_len = u16::from_be_bytes([*payload.get(pos)?, *payload.get(pos + 1)?]) as usize;
+    pos += 2 + cipher_len;
+    let compression_len = *payload.get(pos)? as usize;
+    pos += 1 + compression_len;
+    let ext_len_pos = pos;
+    let total_ext_len =
+        u16::from_be_bytes([*payload.get(pos)?, *payload.get(pos + 1)?]) as usize;
+    if ext_len_pos + 2 + total_ext_len != payload.len() {
+        return None;
+    }
+
+    let delta = new_name.len() as isize - len as isize;
+    let new_record_len = (u16::from_be_bytes([payload[3], payload[4]]) as isize + delta) as usize;
+    let hs_len =
+        ((payload[6] as usize) << 16) | ((payload[7] as usize) << 8) | (payload[8] as usize);
+    let new_hs_len = (hs_len as isize + delta) as usize;
+    let new_ext_len = (ext_len as isize + delta) as usize;
+    let new_list_len = (list_len as isize + delta) as usize;
+    let new_total_ext_len = (total_ext_len as isize + delta) as usize;
+    if new_record_len > u16::MAX as usize
+        || new_hs_len > 0xFF_FFFF
+        || new_ext_len > u16::MAX as usize
+        || new_list_len > u16::MAX as usize
+        || new_total_ext_len > u16::MAX as usize
+    {
+        return None;
+    }
+
+    let new_len = payload.len().checked_add_signed(delta)?;
+    let mut out = Vec::with_capacity(new_len);
+    out.extend_from_slice(&payload[..offset]);
+    out.extend_from_slice(new_name);
+    out.extend_from_slice(&payload[end..]);
+
+    out[3..5].copy_from_slice(&(new_record_len as u16).to_be_bytes());
+    out[6] = ((new_hs_len >> 16) & 0xff) as u8;
+    out[7] = ((new_hs_len >> 8) & 0xff) as u8;
+    out[8] = (new_hs_len & 0xff) as u8;
+    out[ext_len_pos..ext_len_pos + 2].copy_from_slice(&(new_total_ext_len as u16).to_be_bytes());
+    out[offset - 7..offset - 5].copy_from_slice(&(new_ext_len as u16).to_be_bytes());
+    out[offset - 5..offset - 3].copy_from_slice(&(new_list_len as u16).to_be_bytes());
+    out[offset - 2..offset].copy_from_slice(&(new_name.len() as u16).to_be_bytes());
+    Some(out)
 }
 
 /// Offset of the TCP header inside an IPv4/IPv6 packet.
@@ -804,6 +914,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn tls_record_split_moves_the_sni_to_the_second_record() {
+        let tls = client_hello_payload(Some("example.com"));
+        let ch = parse_client_hello(&tls).expect("ch");
+        // Split one byte into the handshake: the SNI ends up in record two.
+        let split = tls_record_split(&tls, 1).expect("tlsrec");
+        assert_eq!(split.len(), tls.len() + 5);
+        // Record 1: 0x16, version, length 1, one handshake byte.
+        assert_eq!(&split[..5], &[0x16, 0x03, 0x03, 0x00, 0x01]);
+        assert_eq!(split[5], tls[5]);
+        // Record 2: the rest of the handshake.
+        let second_len = u16::from_be_bytes([split[9], split[10]]) as usize;
+        assert_eq!(second_len, tls.len() - 6);
+        assert_eq!(&split[11..], &tls[6..]);
+        // The SNI is not in the first record.
+        let name = b"example.com";
+        assert!(!split[..6].windows(name.len()).any(|w| w == name));
+        assert!(split[6..].windows(name.len()).any(|w| w == name));
+        // The original hello is still parseable after stripping the extra
+        // record header, i.e. the handshake bytes are unchanged.
+        let mut restored = Vec::new();
+        restored.extend_from_slice(&tls[..5]);
+        restored.extend_from_slice(&split[5..6]);
+        restored.extend_from_slice(&split[11..]);
+        assert_eq!(restored, tls);
+        assert_eq!(ch.sni.as_deref(), Some("example.com"));
+        // Invalid input is rejected.
+        assert!(tls_record_split(&tls[..4], 1).is_none());
+        assert!(tls_record_split(&[0u8; 10], 1).is_none());
+    }
+
+    #[test]
     fn fake_ttl_lowers_ttl() {
         let tls = client_hello_payload(Some("example.com"));
         let mut packet = vec![0u8; 40 + tls.len()];
@@ -1028,6 +1169,41 @@ pub(crate) mod tests {
         assert_ne!(sni, "www.youtube.com");
         assert_eq!(sni.len(), "www.youtube.com".len());
         assert!(sni.ends_with(".com"));
+    }
+
+    #[test]
+    fn replace_sni_with_a_shorter_google_name_recalculates_lengths() {
+        let payload = real_client_hello();
+        let ch = parse_client_hello(&payload).expect("ch");
+        let fake = replace_sni_with(&payload, &ch, b"www.google.com").expect("fake");
+        // "www.google.com" is one byte shorter than "www.youtube.com".
+        assert_eq!(fake.len(), payload.len() - 1);
+        let parsed = parse_client_hello(&fake).expect("fake client hello");
+        assert_eq!(parsed.sni.as_deref(), Some("www.google.com"));
+        assert_eq!(parsed.sni_len, Some("www.google.com".len()));
+        assert_eq!(parsed.record_len, ch.record_len - 1);
+        // The record header length matches the payload and the body length
+        // field matches the record length.
+        assert_eq!(5 + parsed.record_len, fake.len());
+        assert_eq!(parsed.body_len, parsed.record_len - 4);
+        // The random and everything after the name are preserved; only the
+        // length fields before the name changed.
+        let offset = ch.sni_offset.expect("offset");
+        assert_eq!(&fake[11..43], &payload[11..43]);
+        let tail = &payload[offset + ch.sni_len.unwrap()..];
+        assert_eq!(&fake[offset + "www.google.com".len()..], tail);
+    }
+
+    #[test]
+    fn replace_sni_with_a_longer_name_grows_the_hello() {
+        let payload = real_client_hello();
+        let ch = parse_client_hello(&payload).expect("ch");
+        let long_name = b"rr3---sn-aj5go5-5p.googlevideo.com";
+        let fake = replace_sni_with(&payload, &ch, long_name).expect("fake");
+        assert_eq!(fake.len(), payload.len() + long_name.len() - ch.sni_len.unwrap());
+        let parsed = parse_client_hello(&fake).expect("fake client hello");
+        assert_eq!(parsed.sni.as_deref(), Some("rr3---sn-aj5go5-5p.googlevideo.com"));
+        assert_eq!(5 + parsed.record_len, fake.len());
     }
 
     #[test]

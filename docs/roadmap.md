@@ -184,11 +184,42 @@
   only the first video host is probed. Retransmitted ClientHellos of the same
   connection replace the held copy instead of being queued twice.
 
+## 1.5.3 — browser-fingerprint fake, tlsrec, faster googlevideo probe
+- Feedback on 1.5.2: video hosts (`rr*.googlevideo.com`) still fell back to
+  `disorder` after the 600 ms budget, and the background probe did not find a
+  strategy within 2 s either. `www.youtube.com` worked with
+  `fake-badseq-split`.
+- Fake ClientHello now reuses the browser's own ClientHello with the SNI
+  replaced by `www.google.com` (all TLS length fields recalculated, padding
+  added back to the real segment length). Cipher suites, extensions, key
+  share and random stay the browser's, so the TSPU sees a genuine browser
+  hello for Google — like zapret's `tls_clienthello_www_google_com` template.
+  A complete rustls hello for `www.google.com` is still used when the browser
+  hello is split across TCP segments.
+- New strategy `tlsrec`: the ClientHello handshake is re-framed into two TLS
+  records (a 5-byte record header is inserted; the handshake bytes and the TLS
+  transcript are unchanged). A DPI that only parses the first TLS record loses
+  the SNI. Candidates `tlsrec:1` and `tlsrec:2` are probed right after the
+  badseq fake+split pairs.
+- Faster probe: the host is resolved once per detection and the address list
+  (IPv4 first) is shared by every candidate probe, so a slow DNS lookup no
+  longer eats the budget or delays 20+ threads. Direct check 250 ms, fast
+  candidate budget 750 ms (worst-case hold ≈ 1.0 s), background probe timeout
+  2.5 s. `fake-badseq-split:1` is tried before position 2 (zapret: split-pos
+  1 or 2), `fake-badseq`/`badsum`/`md5sig` and `split2`/`disorder2` follow,
+  low-TTL fakes (4–8) are last.
+- Fake packets are repeated 11 times (`--dpi-desync-repeats=11` in zapret).
+- Late background success now replays the last held ClientHello with the
+  confirmed strategy (TCP deduplicates it as a retransmission), so a
+  connection that received the fast `disorder` fallback can still be rescued.
+- The "no strategy confirmed" warning now reports the number of candidates
+  and resolved addresses for diagnostics.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.
 - Optional DNS-over-QUIC upstream.
-- More DPI strategies (ts fooling, multisplit/seqovl/tlsrec/oob, per-host
+- More DPI strategies (ts fooling, multisplit/seqovl/oob, per-host
   strategy overrides).
 
 ## Not promised
