@@ -1397,7 +1397,18 @@ impl ObscuraApp {
                 egui::ComboBox::from_id_salt("dpi-strategy")
                     .selected_text(&self.config.dpi.strategy)
                     .show_ui(ui, |ui| {
-                        for strategy in ["auto", "alias", "case", "split", "fake", "none"] {
+                        for strategy in [
+                            "auto",
+                            "disorder",
+                            "fake-badsum",
+                            "fake-badseq",
+                            "fake-noack",
+                            "fake-split",
+                            "fake-disorder",
+                            "fake",
+                            "split",
+                            "none",
+                        ] {
                             ui.selectable_value(
                                 &mut self.config.dpi.strategy,
                                 strategy.to_string(),
@@ -1444,14 +1455,16 @@ impl ObscuraApp {
         ui.colored_label(
             MUTED,
             "В режимах smart и auto для каждого домена (SNI) автоматически \
-             подбирается своя техника: доступные напрямую сайты не трогаются, \
-             для заблокированных по очереди проверяются alias, case и split. \
-             alias заменяет SNI на неизвестное имя той же длины (aaaaaaaaaaa) — \
-             DPI не видит запрещённый домен, а сервер отдаёт сертификат по \
-             умолчанию для этого IP (работает для YouTube, Discord, Cloudflare). \
-             case меняет регистр букв (WwW.YoUtUbE.CoM) — для фильтров, \
-             сравнивающих имя с нижним регистром. Порты: пусто — все TCP-порты \
-             (браузеры, игры, приложения). Обход действует на IPv4 и IPv6.",
+             подбирается рабочая техника: доступные напрямую сайты не трогаются, \
+             для заблокированных проверяются disorder (сегменты ClientHello в \
+             обратном порядке), fake (фейковый ClientHello с другим SNI и низким \
+             TTL, неверной контрольной суммой, сдвинутым seq или без ACK), \
+             fake+disorder и split. Содержимое настоящего ClientHello не \
+             меняется, поэтому TLS-рукопожатие (включая TLS 1.3) остаётся целым, \
+             а выбранная стратегия кэшируется по домену. В ручном режиме \
+             выбранная стратегия применяется ко всем доменам. Порты: пусто — все \
+             TCP-порты (браузеры, игры, приложения). Обход действует на IPv4 и \
+             IPv6.",
         );
         ui.add_space(4.0);
         ui.label("Домены (SNI), по одному на строку. Пусто — все домены:");

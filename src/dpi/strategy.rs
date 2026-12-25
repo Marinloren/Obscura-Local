@@ -5,15 +5,34 @@
 pub enum StrategyKind {
     /// Pick a working strategy automatically by probing the target host.
     Auto,
-    /// Split the ClientHello across two TCP segments.
+    /// Split the ClientHello across two TCP segments inside the SNI.
     Split,
-    /// Rewrite the SNI host name in alternating case (WwW.YoUtUbE.CoM).
+    /// Split the ClientHello after the first TLS record byte.
+    Split1,
+    /// Split inside the SNI and send the second segment first.
+    Disorder,
+    /// Split after the first TLS record byte and send the second segment first.
+    Disorder1,
+    /// Legacy: rewrite the SNI host name in alternating case. Changes the
+    /// ClientHello, so TLS 1.3 CertificateVerify fails — kept for manual use.
     Case,
-    /// Replace the SNI host name with an unknown name of the same length
-    /// (`discord.com` -> `aaaaaaaaaaa`).
+    /// Legacy: replace the SNI host name with an unknown name of the same
+    /// length. Changes the ClientHello, so TLS 1.3 CertificateVerify fails.
     Alias,
-    /// Send a fake low-TTL packet before the real one.
+    /// Send a fake ClientHello (different SNI) with a low TTL before the real
+    /// one. The fake packet reaches the DPI but not the server.
     Fake,
+    /// Send a fake ClientHello with a corrupted TCP checksum before the real
+    /// one. The server drops it; the DPI usually sees it.
+    FakeBadsum,
+    /// Send a fake ClientHello with a sequence number outside the TCP window.
+    FakeBadseq,
+    /// Send a fake ClientHello without the TCP ACK flag.
+    FakeDataNoAck,
+    /// Fake ClientHello followed by a split of the real one.
+    FakeSplit,
+    /// Fake ClientHello followed by a disorder split of the real one.
+    FakeDisorder,
     /// Do not modify anything.
     None,
 }
@@ -22,10 +41,10 @@ pub enum StrategyKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Strategy {
     pub kind: StrategyKind,
-    /// Byte offset inside the TLS record used by [`StrategyKind::Split`].
+    /// Byte offset inside the TLS record used by split/disorder strategies.
     /// Zero means "automatic": split inside the SNI host name.
     pub position: usize,
-    /// TTL used by the [`StrategyKind::Fake`].
+    /// TTL used by the [`StrategyKind::Fake`] strategy.
     pub ttl: u8,
 }
 
@@ -35,12 +54,15 @@ impl Strategy {
         Self {
             kind,
             position: 0,
-            ttl: 1,
+            // Zero means "use the configured fake_ttl".
+            ttl: 0,
         }
     }
 
-    /// Parse a strategy from its textual form: `auto`, `split`, `fake`,
-    /// `none`, optionally with parameters (`split:64`, `fake:2`).
+    /// Parse a strategy from its textual form: `auto`, `split`, `disorder`,
+    /// `fake`, `fake-badsum`, `fake-badseq`, `fake-noack`, `fake-split`,
+    /// `fake-disorder`, `none`, optionally with parameters (`split:64`,
+    /// `fake:3`).
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
         let (name, arg) = match raw.split_once(':') {
             Some((name, arg)) => (name.trim(), Some(arg.trim())),
@@ -49,9 +71,17 @@ impl Strategy {
         let kind = match name.to_ascii_lowercase().as_str() {
             "auto" => StrategyKind::Auto,
             "split" | "split2" => StrategyKind::Split,
+            "split1" | "split-1" => StrategyKind::Split1,
+            "disorder" | "disorder2" => StrategyKind::Disorder,
+            "disorder1" | "disorder-1" => StrategyKind::Disorder1,
             "case" | "sni-case" | "snicase" | "mix" | "mixed" => StrategyKind::Case,
             "alias" | "sni-alias" | "replace" | "anon" => StrategyKind::Alias,
             "fake" | "fakedata" => StrategyKind::Fake,
+            "fake-badsum" | "fakebadsum" | "badsum" => StrategyKind::FakeBadsum,
+            "fake-badseq" | "fakebadseq" | "badseq" => StrategyKind::FakeBadseq,
+            "fake-noack" | "fakenoack" | "datanoack" => StrategyKind::FakeDataNoAck,
+            "fake-split" | "fakesplit" | "fake+split" => StrategyKind::FakeSplit,
+            "fake-disorder" | "fakedisorder" | "fake+disorder" => StrategyKind::FakeDisorder,
             "none" | "off" => StrategyKind::None,
             other => anyhow::bail!("unknown dpi strategy '{other}'"),
         };
@@ -61,8 +91,13 @@ impl Strategy {
                 .parse()
                 .map_err(|_| anyhow::anyhow!("invalid strategy parameter '{value}'"))?;
             match kind {
-                StrategyKind::Split => strategy.position = parsed as usize,
-                StrategyKind::Fake => strategy.ttl = parsed as u8,
+                StrategyKind::Split
+                | StrategyKind::Split1
+                | StrategyKind::Disorder
+                | StrategyKind::Disorder1
+                | StrategyKind::FakeSplit
+                | StrategyKind::FakeDisorder => strategy.position = parsed as usize,
+                StrategyKind::Fake => strategy.ttl = parsed.clamp(1, 255) as u8,
                 _ => {}
             }
         }
@@ -79,9 +114,42 @@ impl Strategy {
             StrategyKind::Split => {
                 format!("Разделение ClientHello на два сегмента (позиция {})", self.position)
             }
-            StrategyKind::Case => "Смена регистра SNI (WwW.YoUtUbE.CoM)".to_string(),
-            StrategyKind::Alias => "Подмена SNI на неизвестное имя той же длины".to_string(),
-            StrategyKind::Fake => format!("Фиктивный пакет с TTL={}", self.ttl),
+            StrategyKind::Split1 => {
+                "Разделение ClientHello после первого байта".to_string()
+            }
+            StrategyKind::Disorder => {
+                "Обратный порядок сегментов ClientHello (disorder)".to_string()
+            }
+            StrategyKind::Disorder1 => {
+                "Обратный порядок сегментов после первого байта (disorder1)".to_string()
+            }
+            StrategyKind::Case => {
+                "Смена регистра SNI (несовместимо с TLS 1.3)".to_string()
+            }
+            StrategyKind::Alias => {
+                "Подмена SNI (несовместимо с TLS 1.3)".to_string()
+            }
+            StrategyKind::Fake if self.ttl == 0 => {
+                "Фейковый ClientHello с TTL из настроек".to_string()
+            }
+            StrategyKind::Fake => {
+                format!("Фейковый ClientHello с TTL={}", self.ttl)
+            }
+            StrategyKind::FakeBadsum => {
+                "Фейковый ClientHello с неверной контрольной суммой".to_string()
+            }
+            StrategyKind::FakeBadseq => {
+                "Фейковый ClientHello со сдвинутым sequence number".to_string()
+            }
+            StrategyKind::FakeDataNoAck => {
+                "Фейковый ClientHello без флага ACK".to_string()
+            }
+            StrategyKind::FakeSplit => {
+                "Фейковый ClientHello + разделение настоящего".to_string()
+            }
+            StrategyKind::FakeDisorder => {
+                "Фейковый ClientHello + обратный порядок сегментов".to_string()
+            }
             StrategyKind::None => "Без модификации пакетов".to_string(),
         }
     }
@@ -92,44 +160,27 @@ impl Strategy {
         !matches!(self.kind, StrategyKind::None)
     }
 
-    /// Concrete strategies tried by the auto selector, in order.
+    /// Concrete strategies tried by the global auto selector, in order.
     pub fn auto_order() -> Vec<Strategy> {
         vec![
+            Strategy::new(StrategyKind::Disorder),
+            Strategy::new(StrategyKind::Disorder1),
+            Strategy::new(StrategyKind::FakeBadsum),
+            Strategy::new(StrategyKind::FakeBadseq),
+            Strategy::new(StrategyKind::FakeDataNoAck),
             Strategy {
-                kind: StrategyKind::Alias,
+                kind: StrategyKind::Fake,
                 position: 0,
-                ttl: 1,
-            },
-            Strategy {
-                kind: StrategyKind::Case,
-                position: 0,
-                ttl: 1,
-            },
-            Strategy {
-                kind: StrategyKind::Split,
-                position: 0,
-                ttl: 1,
+                ttl: 5,
             },
             Strategy {
                 kind: StrategyKind::Fake,
                 position: 0,
-                ttl: 1,
+                ttl: 8,
             },
-            Strategy {
-                kind: StrategyKind::Fake,
-                position: 0,
-                ttl: 2,
-            },
-            Strategy {
-                kind: StrategyKind::Split,
-                position: 16,
-                ttl: 1,
-            },
-            Strategy {
-                kind: StrategyKind::Split,
-                position: 80,
-                ttl: 1,
-            },
+            Strategy::new(StrategyKind::FakeSplit),
+            Strategy::new(StrategyKind::FakeDisorder),
+            Strategy::new(StrategyKind::Split),
         ]
     }
 }
@@ -142,11 +193,17 @@ mod tests {
     fn parses_bare_kinds() {
         assert_eq!(Strategy::parse("auto").unwrap().kind, StrategyKind::Auto);
         assert_eq!(Strategy::parse("SPLIT").unwrap().kind, StrategyKind::Split);
+        assert_eq!(Strategy::parse("split1").unwrap().kind, StrategyKind::Split1);
+        assert_eq!(Strategy::parse("disorder").unwrap().kind, StrategyKind::Disorder);
+        assert_eq!(Strategy::parse("disorder1").unwrap().kind, StrategyKind::Disorder1);
         assert_eq!(Strategy::parse("case").unwrap().kind, StrategyKind::Case);
-        assert_eq!(Strategy::parse("sni-case").unwrap().kind, StrategyKind::Case);
         assert_eq!(Strategy::parse("alias").unwrap().kind, StrategyKind::Alias);
-        assert_eq!(Strategy::parse("sni-alias").unwrap().kind, StrategyKind::Alias);
         assert_eq!(Strategy::parse("fake").unwrap().kind, StrategyKind::Fake);
+        assert_eq!(Strategy::parse("fake-badsum").unwrap().kind, StrategyKind::FakeBadsum);
+        assert_eq!(Strategy::parse("badseq").unwrap().kind, StrategyKind::FakeBadseq);
+        assert_eq!(Strategy::parse("datanoack").unwrap().kind, StrategyKind::FakeDataNoAck);
+        assert_eq!(Strategy::parse("fake-split").unwrap().kind, StrategyKind::FakeSplit);
+        assert_eq!(Strategy::parse("fake+disorder").unwrap().kind, StrategyKind::FakeDisorder);
         assert_eq!(Strategy::parse("none").unwrap().kind, StrategyKind::None);
     }
 
@@ -162,6 +219,10 @@ mod tests {
         let fake = Strategy::parse("fake:3").unwrap();
         assert_eq!(fake.kind, StrategyKind::Fake);
         assert_eq!(fake.ttl, 3);
+
+        let disorder = Strategy::parse("disorder:12").unwrap();
+        assert_eq!(disorder.kind, StrategyKind::Disorder);
+        assert_eq!(disorder.position, 12);
     }
 
     #[test]
@@ -175,6 +236,11 @@ mod tests {
         let order = Strategy::auto_order();
         assert!(!order.is_empty());
         assert!(order.iter().all(|strategy| strategy.is_active()));
+        // Changing the ClientHello breaks TLS 1.3 CertificateVerify, so the
+        // automatic selector must not use case/alias.
+        assert!(order
+            .iter()
+            .all(|strategy| !matches!(strategy.kind, StrategyKind::Case | StrategyKind::Alias)));
     }
 
     #[test]

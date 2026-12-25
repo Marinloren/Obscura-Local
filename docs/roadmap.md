@@ -123,12 +123,42 @@
   no WM_PAINT, so the tray listener shows the window with `ShowWindow` to wake
   the egui loop before processing the command.
 
+## 1.5.1 — honest auto-probe and transcript-safe strategies (released)
+- Root cause of «YouTube/Discord still do not load» in 1.5.0: changing the SNI
+  in flight (`case`, `alias`) changes the ClientHello bytes that are part of
+  the TLS handshake transcript. The server computes its `Finished` over the
+  modified ClientHello, the browser over the original one, and the connection
+  is reset (`ERR_CONNECTION_RESET` in Chrome, `SEC_E_MESSAGE_ALTERED` in
+  schannel/curl). The 1.5.0 probe gave a false positive because rustls itself
+  generated a ClientHello with the modified SNI, so its transcript matched the
+  server's.
+- `case` and `alias` are removed from the automatic selector and kept only as
+  manual legacy strategies.
+- New transcript-safe strategies: `disorder` (split inside SNI, second segment
+  sent first), `disorder1`, `split1`, `fake` (fake ClientHello with another
+  same-length SNI + low TTL), `fake-badsum` (corrupted TCP checksum; the
+  WinDivert `TCPChecksum` flag is cleared so the driver injects it as-is),
+  `fake-badseq` (sequence shifted by -10000), `fake-noack` (ACK flag cleared),
+  `fake-split`, `fake-disorder`.
+- Honest per-host detection: the probe sends a normal rustls ClientHello with
+  the original SNI and is marked in `ProbePorts` with the strategy under test,
+  so the engine applies that strategy in flight and the probe verifies the real
+  handshake transcript (certificate against the original host). After the
+  direct check, the previously working strategy and all candidates are probed
+  in parallel (600 ms timeout); the first success is cached per SNI and used
+  as the preferred strategy for the next hosts. Held ClientHellos are flushed
+  immediately when the probe finishes.
+- WinDivert queue time is raised to 5 s (`WinDivertSetParam`, best effort) so
+  the held first ClientHello survives the probe.
+- Global `auto` in manual mode now also probes through the engine with the
+  same honest TLS probe.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.
 - Optional DNS-over-QUIC upstream.
-- More DPI strategies (fragment, oob), case-mix combined with split, and
-  per-host strategy overrides.
+- More DPI strategies (md5sig/ts fooling, fake+TTL combinations, per-host
+  strategy overrides).
 
 ## Not promised
 No local-only design can provide a remote egress route or guarantee bypass of

@@ -24,6 +24,12 @@ const INVALID_HANDLE: isize = -1;
 const SHUTDOWN_BOTH: u32 = 3;
 const MAX_PACKET: usize = 65536;
 const ADDR_SIZE: usize = 128;
+/// `WINDIVERT_PARAM_QUEUE_TIME` from the WinDivert 2.x API.
+const PARAM_QUEUE_TIME: i32 = 1;
+/// How long captured packets may wait in the queue, in milliseconds. The
+/// per-host probe holds the first ClientHello for about a second while it
+/// picks a strategy, so the default of 2 s is too tight.
+const QUEUE_TIME_MS: u64 = 5000;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -40,6 +46,7 @@ type WinDivertSendFn =
     unsafe extern "system" fn(HANDLE, *const c_void, u32, *mut u32, *const c_void) -> BOOL;
 type WinDivertShutdownFn = unsafe extern "system" fn(HANDLE, u32) -> BOOL;
 type WinDivertCloseFn = unsafe extern "system" fn(HANDLE) -> BOOL;
+type WinDivertSetParamFn = unsafe extern "system" fn(HANDLE, i32, u64) -> BOOL;
 
 /// Resolved WinDivert entry points.
 struct Funcs {
@@ -48,6 +55,7 @@ struct Funcs {
     send: WinDivertSendFn,
     shutdown: WinDivertShutdownFn,
     close: WinDivertCloseFn,
+    set_param: Option<WinDivertSetParamFn>,
 }
 
 /// A live WinDivert handle.
@@ -72,6 +80,12 @@ impl WinDivertBackend {
             let error = last_error();
             unsafe { FreeLibrary(lib) };
             bail!("WinDivertOpen failed: {error}");
+        }
+        if let Some(set_param) = funcs.set_param {
+            // Best effort: older DLLs may not support the call.
+            unsafe {
+                set_param(handle, PARAM_QUEUE_TIME, QUEUE_TIME_MS);
+            }
         }
         Ok(Self {
             lib,
@@ -149,6 +163,7 @@ fn load_library() -> Result<(HMODULE, Funcs)> {
     let send = resolve::<WinDivertSendFn>(lib, "WinDivertSend");
     let shutdown = resolve::<WinDivertShutdownFn>(lib, "WinDivertShutdown");
     let close = resolve::<WinDivertCloseFn>(lib, "WinDivertClose");
+    let set_param = resolve::<WinDivertSetParamFn>(lib, "WinDivertSetParam");
     let (Some(open), Some(recv), Some(send), Some(shutdown), Some(close)) =
         (open, recv, send, shutdown, close)
     else {
@@ -163,6 +178,7 @@ fn load_library() -> Result<(HMODULE, Funcs)> {
             send,
             shutdown,
             close,
+            set_param,
         },
     ))
 }

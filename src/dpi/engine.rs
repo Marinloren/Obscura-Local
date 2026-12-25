@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 
 use crate::config::{Config, DpiConfig};
 use crate::dpi::packet;
-use crate::dpi::probe::{self, ProbeKind, ProbePorts};
+use crate::dpi::probe::{self, ProbePorts};
 use crate::dpi::strategy::{Strategy, StrategyKind};
 use crate::dpi::tls;
 use crate::logging::Logger;
@@ -117,25 +117,34 @@ enum HostState {
     /// A probe is running in the background; packets for the host are held.
     Probing,
     /// The strategy chosen for this host.
-    Ready(StrategyKind),
+    Ready(Strategy),
 }
 
-/// The running DPI engine.
-pub struct Engine {
+/// Shared state of the running engine. Kept behind an `Arc` so a probe thread
+/// can wake the engine and flush the packets held for its host as soon as the
+/// decision is ready.
+struct EngineInner {
     config: EngineConfig,
     backend: Arc<dyn Backend>,
     stats: Arc<Mutex<Stats>>,
-    stop: Arc<AtomicBool>,
     /// When false the engine only counts packets and passes them through.
     active: Arc<AtomicBool>,
     logger: Logger,
-    /// Local ports of in-flight TLS probes: their packets pass untouched, so
-    /// a probe can complete while the engine keeps processing the queue.
+    /// Local ports of in-flight TLS probes mapped to the strategy the engine
+    /// must apply to their ClientHello (`None` = pass untouched).
     probe_ports: ProbePorts,
     /// Strategy chosen for each SNI host (lower-case) in per-host mode.
     host_cache: Arc<Mutex<HashMap<String, HostState>>>,
     /// ClientHello packets held while the strategy for their host is probed.
     pending: Mutex<Vec<(String, Packet)>>,
+    /// Last strategy that worked in per-host mode; tried first for new hosts.
+    preferred: Mutex<Option<Strategy>>,
+}
+
+/// The running DPI engine.
+pub struct Engine {
+    inner: Arc<EngineInner>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Engine {
@@ -148,36 +157,52 @@ impl Engine {
         logger: Logger,
         probe_ports: ProbePorts,
     ) -> Self {
-        Self {
+        let inner = Arc::new(EngineInner {
             config,
             backend,
             stats,
-            stop,
             active,
             logger,
             probe_ports,
             host_cache: Arc::new(Mutex::new(HashMap::new())),
             pending: Mutex::new(Vec::new()),
-        }
+            preferred: Mutex::new(None),
+        });
+        Self { inner, stop }
     }
 
+    /// Process packets until stopped or the backend is shut down.
+    pub fn run(&mut self) {
+        while !self.stop.load(Ordering::SeqCst) {
+            let Some(packet) = self.inner.backend.recv() else {
+                break;
+            };
+            self.inner.flush_pending();
+            self.inner.process(&packet);
+        }
+    }
+}
+
+impl EngineInner {
     /// Strategy for this ClientHello, or `None` when the host is being probed
     /// and the packet has been held until the decision is made.
     ///
     /// In per-host mode the first ClientHello for a new SNI starts a
-    /// background TLS probe (direct path, then alias, case, split); the
-    /// result is cached for the host. The engine loop keeps running, so the
-    /// probe's own packets (marked by their local port) pass untouched.
+    /// background TLS probe (direct path, then disorder, fake and split
+    /// variants in parallel); the result is cached for the host. The engine
+    /// loop keeps running, and the probe's own ClientHello is marked by its
+    /// local port in `probe_ports`, so the engine applies the tested strategy
+    /// to exactly the bytes the probe sends.
     fn effective_strategy(
-        &self,
+        self: &Arc<Self>,
         client_hello: &tls::ClientHello,
         packet: &Packet,
-    ) -> Option<StrategyKind> {
+    ) -> Option<Strategy> {
         if !self.config.per_host {
-            return Some(self.config.strategy.kind);
+            return Some(self.config.strategy);
         }
         let Some(sni) = &client_hello.sni else {
-            return Some(self.config.strategy.kind);
+            return Some(self.config.strategy);
         };
         let key = sni.to_ascii_lowercase();
         let state = self
@@ -186,7 +211,7 @@ impl Engine {
             .ok()
             .and_then(|cache| cache.get(&key).copied());
         match state {
-            Some(HostState::Ready(kind)) => Some(kind),
+            Some(HostState::Ready(strategy)) => Some(strategy),
             Some(HostState::Probing) => {
                 self.hold(&key, packet);
                 None
@@ -214,25 +239,31 @@ impl Engine {
     }
 
     /// Run the TLS probe for one host in the background and cache the result.
-    fn spawn_probe(&self, key: String, sni: String) {
-        let cache = Arc::clone(&self.host_cache);
-        let logger = self.logger.clone();
-        let ports = Arc::clone(&self.probe_ports);
+    fn spawn_probe(self: &Arc<Self>, key: String, sni: String) {
+        let inner = Arc::clone(self);
         let _ = std::thread::Builder::new()
             .name("dpi-probe".to_string())
             .spawn(move || {
-                let kind = detect_host_strategy(&sni, &logger, &ports);
-                if let Ok(mut cache) = cache.lock() {
-                    cache.insert(key, HostState::Ready(kind));
+                let strategy = detect_host_strategy(&sni, &inner);
+                if strategy.kind != StrategyKind::None {
+                    if let Ok(mut preferred) = inner.preferred.lock() {
+                        *preferred = Some(strategy);
+                    }
                 }
+                if let Ok(mut cache) = inner.host_cache.lock() {
+                    cache.insert(key, HostState::Ready(strategy));
+                }
+                // Send the held ClientHello right away instead of waiting for
+                // the next packet (the browser retransmission may be a second
+                // away, and WinDivert does not hold packets forever).
+                inner.flush_pending();
             });
     }
 
     /// Send packets that waited for their host's probe decision, once it is
-    /// known. Called for every received packet; the browser's TCP
-    /// retransmission guarantees a wake-up shortly after the probe finishes.
+    /// known.
     fn flush_pending(&self) {
-        let ready: Vec<(Packet, StrategyKind)> = {
+        let ready: Vec<(Packet, Strategy)> = {
             let Ok(mut pending) = self.pending.lock() else {
                 return;
             };
@@ -243,41 +274,31 @@ impl Engine {
             let mut rest = Vec::with_capacity(pending.len());
             for (key, packet) in pending.drain(..) {
                 match cache.get(&key) {
-                    Some(HostState::Ready(kind)) => ready.push((packet, *kind)),
+                    Some(HostState::Ready(strategy)) => ready.push((packet, *strategy)),
                     _ => rest.push((key, packet)),
                 }
             }
             *pending = rest;
             ready
         };
-        for (packet, kind) in ready {
-            if kind == StrategyKind::None {
+        for (packet, strategy) in ready {
+            if strategy.kind == StrategyKind::None {
                 self.pass(&packet);
             } else {
-                self.apply(kind, &packet);
+                self.apply(strategy, &packet);
             }
         }
     }
 
-    fn is_probe_port(&self, port: u16) -> bool {
+    /// Strategy registered for a probe's local port, if any.
+    fn probe_strategy(&self, port: u16) -> Option<Strategy> {
         self.probe_ports
             .lock()
-            .map(|ports| ports.contains(&port))
-            .unwrap_or(false)
+            .ok()
+            .and_then(|ports| ports.get(&port).copied())
     }
 
-    /// Process packets until stopped or the backend is shut down.
-    pub fn run(&mut self) {
-        while !self.stop.load(Ordering::SeqCst) {
-            let Some(packet) = self.backend.recv() else {
-                break;
-            };
-            self.flush_pending();
-            self.process(&packet);
-        }
-    }
-
-    fn process(&self, packet: &Packet) {
+    fn process(self: &Arc<Self>, packet: &Packet) {
         self.bump(|stats| stats.packets_seen += 1);
 
         // In smart mode the engine can be paused: packets are only counted.
@@ -336,13 +357,6 @@ impl Engine {
             self.pass(packet);
             return;
         };
-        // Packets of our own TLS probes pass untouched: the engine keeps
-        // running while a probe is in flight, and the probe must see the real
-        // path and the modified ClientHello rustls built for it.
-        if self.is_probe_port(tcp.src_port) {
-            self.pass(packet);
-            return;
-        }
         if !self.config.ports.is_empty() && !self.config.ports.contains(&tcp.dst_port) {
             self.pass(packet);
             return;
@@ -360,6 +374,20 @@ impl Engine {
             self.pass(packet);
             return;
         };
+
+        // Probe ClientHello: apply the strategy registered for its local port
+        // (or pass untouched for the direct probe) instead of running host
+        // detection recursively. Probe packets are not counted as user
+        // ClientHellos.
+        if let Some(strategy) = self.probe_strategy(tcp.src_port) {
+            if strategy.kind == StrategyKind::None {
+                self.pass(packet);
+            } else {
+                self.apply(strategy, packet);
+            }
+            return;
+        }
+
         self.bump(|stats| stats.client_hellos += 1);
         if !self.host_allowed(&client_hello) {
             self.pass(packet);
@@ -367,18 +395,18 @@ impl Engine {
         }
         // In per-host mode a new host is probed in the background and this
         // packet is held until the decision is ready (see `flush_pending`).
-        let Some(kind) = self.effective_strategy(&client_hello, packet) else {
+        let Some(strategy) = self.effective_strategy(&client_hello, packet) else {
             return;
         };
-        if kind == StrategyKind::None {
+        if strategy.kind == StrategyKind::None {
             self.pass(packet);
             return;
         }
-        self.apply(kind, packet);
+        self.apply(strategy, packet);
     }
 
     /// Apply a concrete strategy to a TLS ClientHello packet.
-    fn apply(&self, kind: StrategyKind, packet: &Packet) {
+    fn apply(&self, strategy: Strategy, packet: &Packet) {
         let Some(version) = packet::ip_version(&packet.data) else {
             self.pass(packet);
             return;
@@ -412,44 +440,25 @@ impl Engine {
             return;
         };
 
-        match kind {
-            StrategyKind::Split => {
+        match strategy.kind {
+            StrategyKind::Split
+            | StrategyKind::Split1
+            | StrategyKind::Disorder
+            | StrategyKind::Disorder1 => {
+                let disorder = matches!(
+                    strategy.kind,
+                    StrategyKind::Disorder | StrategyKind::Disorder1
+                );
                 // Position 0 means automatic: split inside the SNI host name.
-                let position = if self.config.strategy.position == 0 {
-                    tls::split_position(&client_hello)
-                        .unwrap_or(self.config.split_position)
-                } else {
-                    self.config.strategy.position
+                let position = match strategy.kind {
+                    StrategyKind::Split1 | StrategyKind::Disorder1 => 1,
+                    _ if strategy.position == 0 => tls::split_position(&client_hello)
+                        .unwrap_or(self.config.split_position),
+                    _ => strategy.position,
                 }
                 .min(payload.len().saturating_sub(1));
                 match tls::split_segment(&packet.data, position) {
-                    Some((first, second)) => {
-                        let first_ok = self
-                            .backend
-                            .send(&Packet {
-                                data: first,
-                                addr: packet.addr.clone(),
-                            })
-                            .is_ok();
-                        if !first_ok {
-                            // The original packet was consumed: put it back so
-                            // the connection does not stall, and report it.
-                            self.bump(|stats| stats.errors += 1);
-                            self.pass(packet);
-                            return;
-                        }
-                        if self
-                            .backend
-                            .send(&Packet {
-                                data: second,
-                                addr: packet.addr.clone(),
-                            })
-                            .is_err()
-                        {
-                            self.bump(|stats| stats.errors += 1);
-                        }
-                        self.bump(|stats| stats.packets_modified += 1);
-                    }
+                    Some((first, second)) => self.send_segments(packet, first, second, disorder),
                     None => {
                         self.bump(|stats| stats.errors += 1);
                         self.pass(packet);
@@ -457,7 +466,7 @@ impl Engine {
                 }
             }
             StrategyKind::Case | StrategyKind::Alias => {
-                let modified = if kind == StrategyKind::Case {
+                let modified = if strategy.kind == StrategyKind::Case {
                     tls::mixed_case_sni(&packet.data, &client_hello)
                 } else {
                     tls::alias_sni(&packet.data, &client_hello)
@@ -483,23 +492,119 @@ impl Engine {
                 }
             }
             StrategyKind::Fake => {
-                // Send the fake low-TTL packet first, then the real one.
-                if let Some(fake) = tls::fake_ttl(&packet.data, self.config.fake_ttl) {
-                    if self
-                        .backend
-                        .send(&Packet {
-                            data: fake,
-                            addr: packet.addr.clone(),
-                        })
-                        .is_err()
-                    {
-                        self.bump(|stats| stats.errors += 1);
-                    }
-                }
+                // Fake ClientHello with another SNI and a low TTL, then the
+                // real packet untouched. The fake reaches the DPI but dies on
+                // the way to the server.
+                let ttl = if strategy.ttl == 0 {
+                    self.config.fake_ttl
+                } else {
+                    strategy.ttl
+                };
+                let fake = tls::fake_sni(&packet.data, &client_hello)
+                    .and_then(|data| tls::fake_ttl(&data, ttl));
+                self.send_fake(packet, fake, false);
                 self.pass(packet);
                 self.bump(|stats| stats.packets_modified += 1);
             }
+            StrategyKind::FakeBadsum => {
+                let fake = tls::fake_sni(&packet.data, &client_hello)
+                    .and_then(|data| tls::corrupt_tcp_checksum(&data));
+                // Clear the TCPChecksum flag so WinDivert injects the packet
+                // with the corrupted checksum instead of recomputing it.
+                self.send_fake(packet, fake, true);
+                self.pass(packet);
+                self.bump(|stats| stats.packets_modified += 1);
+            }
+            StrategyKind::FakeBadseq => {
+                let fake = tls::fake_sni(&packet.data, &client_hello)
+                    .and_then(|data| tls::shift_seq(&data, -10_000));
+                self.send_fake(packet, fake, false);
+                self.pass(packet);
+                self.bump(|stats| stats.packets_modified += 1);
+            }
+            StrategyKind::FakeDataNoAck => {
+                let fake = tls::fake_sni(&packet.data, &client_hello)
+                    .and_then(|data| tls::clear_ack_flag(&data));
+                self.send_fake(packet, fake, false);
+                self.pass(packet);
+                self.bump(|stats| stats.packets_modified += 1);
+            }
+            StrategyKind::FakeSplit | StrategyKind::FakeDisorder => {
+                let fake = tls::fake_sni(&packet.data, &client_hello)
+                    .and_then(|data| tls::corrupt_tcp_checksum(&data));
+                self.send_fake(packet, fake, true);
+                let disorder = strategy.kind == StrategyKind::FakeDisorder;
+                let position = if strategy.position == 0 {
+                    tls::split_position(&client_hello).unwrap_or(self.config.split_position)
+                } else {
+                    strategy.position
+                }
+                .min(payload.len().saturating_sub(1));
+                match tls::split_segment(&packet.data, position) {
+                    Some((first, second)) => self.send_segments(packet, first, second, disorder),
+                    None => {
+                        self.bump(|stats| stats.errors += 1);
+                        self.pass(packet);
+                    }
+                }
+            }
             StrategyKind::Auto | StrategyKind::None => self.pass(packet),
+        }
+    }
+
+    /// Send the two halves of a split ClientHello, in reverse order for
+    /// disorder strategies.
+    fn send_segments(&self, packet: &Packet, first: Vec<u8>, second: Vec<u8>, disorder: bool) {
+        let (head, tail) = if disorder {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        let head_ok = self
+            .backend
+            .send(&Packet {
+                data: head,
+                addr: packet.addr.clone(),
+            })
+            .is_ok();
+        if !head_ok {
+            // The original packet was consumed: put it back so the connection
+            // does not stall, and report it.
+            self.bump(|stats| stats.errors += 1);
+            self.pass(packet);
+            return;
+        }
+        if self
+            .backend
+            .send(&Packet {
+                data: tail,
+                addr: packet.addr.clone(),
+            })
+            .is_err()
+        {
+            self.bump(|stats| stats.errors += 1);
+        }
+        self.bump(|stats| stats.packets_modified += 1);
+    }
+
+    /// Inject a fake packet if it was built. With `clear_checksum` the
+    /// WinDivert `TCPChecksum` flag is cleared so a deliberately corrupted
+    /// checksum is sent as-is.
+    fn send_fake(&self, packet: &Packet, fake: Option<Vec<u8>>, clear_checksum: bool) {
+        let Some(fake) = fake else {
+            self.bump(|stats| stats.errors += 1);
+            return;
+        };
+        let mut addr = packet.addr.clone();
+        if clear_checksum {
+            clear_tcp_checksum_flag(&mut addr);
+        }
+        if self
+            .backend
+            .send(&Packet { data: fake, addr })
+            .is_err()
+        {
+            self.bump(|stats| stats.errors += 1);
         }
     }
 
@@ -528,6 +633,23 @@ impl Engine {
             update(&mut stats);
         }
     }
+}
+
+/// Clear the `TCPChecksum` bit in a WinDivert address.
+///
+/// `WINDIVERT_ADDRESS` starts with an 8-byte timestamp followed by a 64-bit
+/// bitfield: `Layer:8`, `Event:8`, `Sniffed:1`, `Outbound:1`, `Loopback:1`,
+/// `Impostor:1`, `IPv6:1`, `IPChecksum:1`, `TCPChecksum:1`, `UDPChecksum:1`.
+/// With the flag cleared, `WinDivertSend` injects the packet without
+/// recalculating the TCP checksum, which is what the `badsum` fooling needs.
+fn clear_tcp_checksum_flag(addr: &mut [u8]) {
+    if addr.len() < 16 {
+        return;
+    }
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&addr[8..16]);
+    let flags = u64::from_ne_bytes(bytes) & !(1u64 << 22);
+    addr[8..16].copy_from_slice(&flags.to_ne_bytes());
 }
 
 /// A backend that does nothing; used when the platform is unsupported or in
@@ -562,9 +684,10 @@ impl DpiController {
     /// Start the engine.
     ///
     /// * `smart` and `auto` — per-host detection: every new SNI is probed
-    ///   once (direct path, case-mix, alias, split) and the first working
-    ///   strategy is cached for that host. Hosts reachable directly are left
-    ///   untouched, so the bypass works for any blocked service independently.
+    ///   once (direct path, then disorder/fake/split variants) and the first
+    ///   working strategy is cached for that host. Hosts reachable directly
+    ///   are left untouched, so the bypass works for any blocked service
+    ///   independently.
     /// * `manual` — use the configured strategy as-is (or pick one globally
     ///   with `auto` by probing `probe_host`).
     pub fn start(config: &Config, log: Logger) -> Result<Self> {
@@ -714,10 +837,15 @@ fn spawn_monitor(
             if stop.load(Ordering::SeqCst) {
                 return;
             }
-            // The probe's packets are marked by their local port, so the
-            // engine passes them untouched: this measures the real direct path
-            // even while the bypass is active.
-            let direct_now = probe::probe(&host, ProbeKind::None, timeout, &probe_ports);
+            // The probe's packets are marked by their local port with the
+            // `None` strategy, so the engine passes them untouched: this
+            // measures the real direct path even while the bypass is active.
+            let direct_now = probe::probe(
+                &host,
+                Strategy::new(StrategyKind::None),
+                timeout,
+                &probe_ports,
+            );
             let previous = direct_available.swap(direct_now, Ordering::SeqCst);
             if previous != direct_now {
                 log.info(format!(
@@ -750,31 +878,88 @@ fn resolve_strategy(dpi: &DpiConfig, log: &Logger) -> Result<Strategy> {
     Ok(requested)
 }
 
+/// Candidate techniques for a single host, tried in parallel after the direct
+/// path failed. None of them changes the ClientHello bytes, so a successful
+/// probe proves that the real handshake transcript stays intact.
+fn auto_probe_candidates() -> Vec<Strategy> {
+    let mut candidates = vec![
+        Strategy::new(StrategyKind::Disorder),
+        Strategy::new(StrategyKind::Disorder1),
+        Strategy::new(StrategyKind::FakeBadsum),
+        Strategy::new(StrategyKind::FakeBadseq),
+        Strategy::new(StrategyKind::FakeDataNoAck),
+        Strategy::new(StrategyKind::FakeSplit),
+        Strategy::new(StrategyKind::FakeDisorder),
+    ];
+    for ttl in [3u8, 5, 8, 12] {
+        candidates.push(Strategy {
+            kind: StrategyKind::Fake,
+            position: 0,
+            ttl,
+        });
+    }
+    candidates.push(Strategy::new(StrategyKind::Split));
+    candidates.push(Strategy::new(StrategyKind::Split1));
+    candidates
+}
+
 /// Pick a strategy for one SNI host by probing it.
 ///
 /// First the direct path is tested: hosts that are not blocked are left
-/// untouched. Then the candidate techniques are tried in order and the first
-/// one that completes a valid TLS handshake (with a certificate matching the
-/// original host) is cached and used for every ClientHello to this host.
-fn detect_host_strategy(sni: &str, log: &Logger, ports: &ProbePorts) -> StrategyKind {
-    let timeout = Duration::from_millis(700);
-    if probe::probe(sni, ProbeKind::None, timeout, ports) {
-        log.info(format!("DPI: {sni} — прямой доступ, без обхода"));
-        return StrategyKind::None;
+/// untouched. Then the strategy that worked for the previous host is tried,
+/// and the remaining candidates are probed in parallel. The first one that
+/// completes a valid TLS handshake (with a certificate matching the original
+/// host) is cached and used for every ClientHello to this host.
+fn detect_host_strategy(sni: &str, inner: &EngineInner) -> Strategy {
+    let timeout = Duration::from_millis(600);
+    let ports = &inner.probe_ports;
+    let direct = Strategy::new(StrategyKind::None);
+    if probe::probe(sni, direct, timeout, ports) {
+        inner.logger.info(format!("DPI: {sni} — прямой доступ, без обхода"));
+        return direct;
     }
-    for kind in [StrategyKind::Alias, StrategyKind::Case, StrategyKind::Split] {
-        if probe::probe(sni, ProbeKind::from(kind), timeout, ports) {
-            log.info(format!(
-                "DPI: {sni} — выбрана стратегия: {}",
-                Strategy::new(kind).describe()
-            ));
-            return kind;
+    // Try the strategy that worked for the previous host together with all
+    // other candidates, so the whole search fits into about one probe timeout
+    // (and inside the WinDivert queue time while the ClientHello is held).
+    let preferred = inner.preferred.lock().ok().and_then(|value| *value);
+    let mut candidates = Vec::new();
+    if let Some(strategy) = preferred {
+        candidates.push(strategy);
+    }
+    for candidate in auto_probe_candidates() {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
         }
     }
-    log.warn(format!(
-        "DPI: {sni} — ни одна стратегия не прошла проверку, применяю смену регистра"
+    let (sender, receiver) = std::sync::mpsc::channel();
+    for strategy in candidates {
+        let sender = sender.clone();
+        let host = sni.to_string();
+        let ports = Arc::clone(ports);
+        let _ = std::thread::Builder::new()
+            .name("dpi-probe-candidate".to_string())
+            .spawn(move || {
+                if probe::probe(&host, strategy, timeout, &ports) {
+                    let _ = sender.send(strategy);
+                }
+            });
+    }
+    drop(sender);
+    // `recv` returns the first successful strategy, or `Err` once every
+    // candidate thread has finished without success.
+    if let Ok(strategy) = receiver.recv() {
+        inner.logger.info(format!(
+            "DPI: {sni} — выбрана стратегия: {}",
+            strategy.describe()
+        ));
+        return strategy;
+    }
+    let fallback = Strategy::new(StrategyKind::Disorder);
+    inner.logger.warn(format!(
+        "DPI: {sni} — ни одна стратегия не прошла проверку, применяю {}",
+        fallback.describe()
     ));
-    StrategyKind::Case
+    fallback
 }
 
 /// Try each strategy from [`Strategy::auto_order`] until one works.
@@ -823,11 +1008,20 @@ fn try_strategy(dpi: &DpiConfig, strategy: Strategy, log: &Logger) -> Result<boo
         Arc::clone(&stop),
         active,
         log.clone(),
+        // The engine gets its own registry and does not know about the probe
+        // below, so the probe's ClientHello is treated as normal traffic and
+        // receives the configured strategy.
         probe::new_probe_ports(),
     );
     let handle = std::thread::spawn(move || engine.run());
 
-    let ok = probe_host(&dpi.probe_host, Duration::from_millis(dpi.probe_timeout_ms));
+    let probe_ports = probe::new_probe_ports();
+    let ok = probe::probe(
+        &dpi.probe_host,
+        Strategy::new(StrategyKind::None),
+        Duration::from_millis(1500),
+        &probe_ports,
+    );
     stop.store(true, Ordering::SeqCst);
     backend.shutdown();
     let _ = handle.join();
@@ -954,9 +1148,27 @@ mod tests {
         assert_eq!(engine.strategy.position, 64);
     }
 
-    /// Backend that records every packet the engine sends back.
+    /// Backend that records every packet the engine sends back, together with
+    /// its address bytes.
     struct RecordingBackend {
-        sent: Mutex<Vec<Vec<u8>>>,
+        sent: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+    }
+
+    impl RecordingBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                sent: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn sent_packets(&self) -> Vec<Vec<u8>> {
+            self.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(data, _)| data.clone())
+                .collect()
+        }
     }
 
     impl Backend for RecordingBackend {
@@ -965,11 +1177,27 @@ mod tests {
         }
 
         fn send(&self, packet: &Packet) -> Result<()> {
-            self.sent.lock().unwrap().push(packet.data.clone());
+            self.sent
+                .lock()
+                .unwrap()
+                .push((packet.data.clone(), packet.addr.clone()));
             Ok(())
         }
 
         fn shutdown(&self) {}
+    }
+
+    /// Create an engine in manual mode with the given strategy.
+    fn engine_with(strategy: Strategy, backend: &Arc<RecordingBackend>) -> Engine {
+        Engine::new(
+            EngineConfig::from(&config(), strategy),
+            Arc::clone(backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        )
     }
 
     fn ipv4_packet(payload: &[u8]) -> Vec<u8> {
@@ -993,9 +1221,7 @@ mod tests {
     fn case_strategy_rewrites_sni_and_replaces_the_original() {
         let payload = tls::tests::real_client_hello();
         let original = ipv4_packet(&payload);
-        let backend = Arc::new(RecordingBackend {
-            sent: Mutex::new(Vec::new()),
-        });
+        let backend = RecordingBackend::new();
         let stats = Arc::new(Mutex::new(Stats::default()));
         let engine = Engine::new(
             EngineConfig::from(&config(), Strategy::new(StrategyKind::Case)),
@@ -1006,12 +1232,12 @@ mod tests {
             Logger::new(16),
             probe::new_probe_ports(),
         );
-        engine.process(&Packet {
+        engine.inner.process(&Packet {
             data: original.clone(),
             addr: vec![0u8; 64],
         });
 
-        let sent = backend.sent.lock().unwrap();
+        let sent = backend.sent_packets();
         assert_eq!(sent.len(), 1, "the original must be replaced by the modified copy");
         assert_eq!(sent[0].len(), original.len());
         let parsed = tls::parse_client_hello(&sent[0][40..]).expect("still a client hello");
@@ -1027,9 +1253,7 @@ mod tests {
     fn case_strategy_keeps_hosts_outside_the_list_untouched() {
         let payload = tls::tests::real_client_hello();
         let original = ipv4_packet(&payload);
-        let backend = Arc::new(RecordingBackend {
-            sent: Mutex::new(Vec::new()),
-        });
+        let backend = RecordingBackend::new();
         let mut dpi = config();
         dpi.hosts = vec!["example.com".to_string()];
         let engine = Engine::new(
@@ -1041,11 +1265,11 @@ mod tests {
             Logger::new(16),
             probe::new_probe_ports(),
         );
-        engine.process(&Packet {
+        engine.inner.process(&Packet {
             data: original.clone(),
             addr: vec![0u8; 64],
         });
-        let sent = backend.sent.lock().unwrap();
+        let sent = backend.sent_packets();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0], original, "packet for a host outside the list must pass unchanged");
     }
@@ -1054,9 +1278,7 @@ mod tests {
     fn alias_strategy_replaces_sni_with_a_same_length_name() {
         let payload = tls::tests::real_client_hello();
         let original = ipv4_packet(&payload);
-        let backend = Arc::new(RecordingBackend {
-            sent: Mutex::new(Vec::new()),
-        });
+        let backend = RecordingBackend::new();
         let stats = Arc::new(Mutex::new(Stats::default()));
         let mut dpi = config();
         dpi.mode = "manual".to_string();
@@ -1069,12 +1291,12 @@ mod tests {
             Logger::new(16),
             probe::new_probe_ports(),
         );
-        engine.process(&Packet {
+        engine.inner.process(&Packet {
             data: original.clone(),
             addr: vec![0u8; 64],
         });
 
-        let sent = backend.sent.lock().unwrap();
+        let sent = backend.sent_packets();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].len(), original.len());
         let parsed = tls::parse_client_hello(&sent[0][40..]).expect("still a client hello");
@@ -1088,9 +1310,7 @@ mod tests {
     #[test]
     fn per_host_mode_uses_the_cached_decision() {
         let payload = tls::tests::real_client_hello();
-        let backend = Arc::new(RecordingBackend {
-            sent: Mutex::new(Vec::new()),
-        });
+        let backend = RecordingBackend::new();
         let mut dpi = config();
         dpi.mode = "smart".to_string();
         let engine = Engine::new(
@@ -1102,33 +1322,32 @@ mod tests {
             Logger::new(16),
             probe::new_probe_ports(),
         );
-        assert!(engine.config.per_host);
+        assert!(engine.inner.config.per_host);
         // Pre-seed the cache so the test does not depend on the network.
         engine
+            .inner
             .host_cache
             .lock()
             .unwrap()
             .insert(
                 "www.youtube.com".to_string(),
-                HostState::Ready(StrategyKind::Alias),
+                HostState::Ready(Strategy::new(StrategyKind::FakeBadsum)),
             );
         let packet = Packet {
             data: ipv4_packet(&payload),
             addr: vec![0u8; 64],
         };
-        let kind = engine.effective_strategy(
+        let kind = engine.inner.effective_strategy(
             &tls::parse_client_hello(&payload).expect("client hello"),
             &packet,
         );
-        assert_eq!(kind, Some(StrategyKind::Alias));
+        assert_eq!(kind, Some(Strategy::new(StrategyKind::FakeBadsum)));
     }
 
     #[test]
     fn manual_mode_uses_the_configured_strategy() {
         let payload = tls::tests::real_client_hello();
-        let backend = Arc::new(RecordingBackend {
-            sent: Mutex::new(Vec::new()),
-        });
+        let backend = RecordingBackend::new();
         let mut dpi = config();
         dpi.mode = "manual".to_string();
         let engine = Engine::new(
@@ -1140,16 +1359,16 @@ mod tests {
             Logger::new(16),
             probe::new_probe_ports(),
         );
-        assert!(!engine.config.per_host);
+        assert!(!engine.inner.config.per_host);
         let packet = Packet {
             data: ipv4_packet(&payload),
             addr: vec![0u8; 64],
         };
-        let kind = engine.effective_strategy(
+        let kind = engine.inner.effective_strategy(
             &tls::parse_client_hello(&payload).expect("client hello"),
             &packet,
         );
-        assert_eq!(kind, Some(StrategyKind::Case));
+        assert_eq!(kind, Some(Strategy::new(StrategyKind::Case)));
     }
 
     #[test]
@@ -1158,12 +1377,13 @@ mod tests {
         // unmodified, even if it carries a ClientHello.
         let payload = tls::tests::real_client_hello();
         let original = ipv4_packet(&payload);
-        let backend = Arc::new(RecordingBackend {
-            sent: Mutex::new(Vec::new()),
-        });
+        let backend = RecordingBackend::new();
         let probe_ports = probe::new_probe_ports();
         // ipv4_packet uses source port 52000.
-        probe_ports.lock().unwrap().insert(52000);
+        probe_ports
+            .lock()
+            .unwrap()
+            .insert(52000, Strategy::new(StrategyKind::None));
         let engine = Engine::new(
             EngineConfig::from(&config(), Strategy::new(StrategyKind::Alias)),
             Arc::clone(&backend) as Arc<dyn Backend>,
@@ -1173,12 +1393,184 @@ mod tests {
             Logger::new(16),
             probe_ports,
         );
-        engine.process(&Packet {
+        engine.inner.process(&Packet {
             data: original.clone(),
             addr: vec![0u8; 64],
         });
-        let sent = backend.sent.lock().unwrap();
+        let sent = backend.sent_packets();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0], original, "probe packets must not be modified");
+    }
+
+    #[test]
+    fn probe_port_applies_its_registered_strategy() {
+        // A probe packet must get the strategy registered for its local port,
+        // not the configured one.
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = RecordingBackend::new();
+        let probe_ports = probe::new_probe_ports();
+        probe_ports
+            .lock()
+            .unwrap()
+            .insert(52000, Strategy::new(StrategyKind::Disorder));
+        let engine = Engine::new(
+            EngineConfig::from(&config(), Strategy::new(StrategyKind::None)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe_ports,
+        );
+        engine.inner.process(&Packet {
+            data: original.clone(),
+            addr: vec![0u8; 64],
+        });
+        let sent = backend.sent_packets();
+        assert_eq!(sent.len(), 2, "disorder splits the ClientHello into two segments");
+        let first = packet::parse_tcp(&sent[0], 20).expect("tcp");
+        let second = packet::parse_tcp(&sent[1], 20).expect("tcp");
+        assert!(first.seq > second.seq, "the second segment must be sent first");
+    }
+
+    #[test]
+    fn disorder_sends_segments_in_reverse_order() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = RecordingBackend::new();
+        let engine = engine_with(Strategy::new(StrategyKind::Disorder), &backend);
+        engine.inner.process(&Packet {
+            data: original.clone(),
+            addr: vec![0u8; 64],
+        });
+        let sent = backend.sent_packets();
+        assert_eq!(sent.len(), 2);
+        let first = packet::parse_tcp(&sent[0], 20).expect("tcp");
+        let second = packet::parse_tcp(&sent[1], 20).expect("tcp");
+        assert!(first.seq > second.seq);
+        assert_eq!(first.seq, second.seq + (sent[1].len() - 40) as u32);
+        // Both segments together carry the original ClientHello.
+        let mut joined = Vec::new();
+        joined.extend_from_slice(&sent[1][40..]);
+        joined.extend_from_slice(&sent[0][40..]);
+        assert_eq!(joined, payload);
+    }
+
+    #[test]
+    fn fake_sends_a_fake_client_hello_before_the_original() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = RecordingBackend::new();
+        let strategy = Strategy {
+            kind: StrategyKind::Fake,
+            position: 0,
+            ttl: 5,
+        };
+        let engine = engine_with(strategy, &backend);
+        engine.inner.process(&Packet {
+            data: original.clone(),
+            addr: vec![0u8; 64],
+        });
+        let sent = backend.sent_packets();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1], original, "the real packet follows the fake one");
+        assert_eq!(sent[0][8], 5, "the fake packet carries the configured TTL");
+        let fake_hello = tls::parse_client_hello(&sent[0][40..]).expect("fake client hello");
+        assert_ne!(fake_hello.sni.as_deref(), Some("www.youtube.com"));
+    }
+
+    #[test]
+    fn fake_badsum_corrupts_the_checksum_and_clears_the_flag() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = RecordingBackend::new();
+        let engine = engine_with(Strategy::new(StrategyKind::FakeBadsum), &backend);
+        let mut addr = vec![0u8; 64];
+        // Outbound | IPChecksum | TCPChecksum bits, as set by WinDivert.
+        let flags = (1u64 << 17) | (1u64 << 21) | (1u64 << 22);
+        addr[8..16].copy_from_slice(&flags.to_ne_bytes());
+        engine.inner.process(&Packet {
+            data: original.clone(),
+            addr,
+        });
+        let recorded = backend.sent.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let (fake, fake_addr) = &recorded[0];
+        let original_tcp = packet::parse_tcp(&original, 20).expect("tcp");
+        let fake_tcp = packet::parse_tcp(fake, 20).expect("tcp");
+        assert_ne!(fake_tcp.checksum, original_tcp.checksum);
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&fake_addr[8..16]);
+        let flags = u64::from_ne_bytes(bytes);
+        assert_eq!(flags & (1u64 << 22), 0, "TCPChecksum flag must be cleared");
+        assert_ne!(flags & (1u64 << 17), 0, "Outbound must be preserved");
+        assert_ne!(flags & (1u64 << 21), 0, "IPChecksum must be preserved");
+        assert_eq!(recorded[1].0, original);
+    }
+
+    #[test]
+    fn fake_disorder_sends_fake_then_disordered_segments() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = RecordingBackend::new();
+        let engine = engine_with(Strategy::new(StrategyKind::FakeDisorder), &backend);
+        engine.inner.process(&Packet {
+            data: original.clone(),
+            addr: vec![0u8; 64],
+        });
+        let sent = backend.sent_packets();
+        assert_eq!(sent.len(), 3, "fake + two disordered segments");
+        let first = packet::parse_tcp(&sent[1], 20).expect("tcp");
+        let second = packet::parse_tcp(&sent[2], 20).expect("tcp");
+        assert!(first.seq > second.seq);
+    }
+
+    #[test]
+    fn flush_pending_sends_held_packets_when_the_decision_is_ready() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = RecordingBackend::new();
+        let mut dpi = config();
+        dpi.mode = "smart".to_string();
+        let engine = Engine::new(
+            EngineConfig::from(&dpi, Strategy::new(StrategyKind::Auto)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        let packet = Packet {
+            data: original,
+            addr: vec![0u8; 64],
+        };
+        engine.inner.hold("www.youtube.com", &packet);
+        assert!(backend.sent_packets().is_empty());
+        engine
+            .inner
+            .host_cache
+            .lock()
+            .unwrap()
+            .insert(
+                "www.youtube.com".to_string(),
+                HostState::Ready(Strategy::new(StrategyKind::Disorder)),
+            );
+        engine.inner.flush_pending();
+        assert_eq!(backend.sent_packets().len(), 2, "the held packet was split");
+        assert!(engine.inner.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn clear_tcp_checksum_flag_clears_only_the_tcp_checksum_bit() {
+        let mut addr = vec![0u8; 64];
+        let flags = (1u64 << 17) | (1u64 << 21) | (1u64 << 22);
+        addr[8..16].copy_from_slice(&flags.to_ne_bytes());
+        clear_tcp_checksum_flag(&mut addr);
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&addr[8..16]);
+        let flags = u64::from_ne_bytes(bytes);
+        assert_eq!(flags, (1u64 << 17) | (1u64 << 21));
     }
 }

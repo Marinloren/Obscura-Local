@@ -321,10 +321,10 @@ pub fn fake_ttl(packet: &[u8], ttl: u8) -> Option<Vec<u8>> {
 /// Rewrite the SNI host name in a TLS ClientHello payload in alternating
 /// case: `www.youtube.com` becomes `WwW.YoUtUbE.CoM`.
 ///
-/// Some DPI filters compare the host name against lower-case block lists
-/// case-sensitively, so the mixed-case name passes; servers treat the SNI
-/// host name case-insensitively (RFC 6066) and complete the handshake as
-/// usual. Only letters are touched, so lengths and offsets stay the same.
+/// Legacy strategy: changing the ClientHello changes the TLS handshake
+/// transcript, so TLS 1.3 servers and browsers disagree on `Finished` and the
+/// connection is reset. Kept only for manual experiments. Only letters are
+/// touched, so lengths and offsets stay the same.
 pub fn mixed_case_payload(payload: &[u8], ch: &ClientHello) -> Option<Vec<u8>> {
     let offset = ch.sni_offset?;
     let len = ch.sni_len?;
@@ -357,11 +357,10 @@ pub fn mixed_case_payload(payload: &[u8], ch: &ClientHello) -> Option<Vec<u8>> {
 /// Replace the SNI host name in a TLS ClientHello payload with a same-length
 /// name made of `a` letters (`discord.com` -> `aaaaaaaaaaa`).
 ///
-/// Case-insensitive DPI filters normalise the case before matching, so the
-/// mixed-case trick does not help against them. A same-length unknown name
-/// keeps every TLS length field and the TCP sequence numbers intact, while a
-/// server that serves a single zone per IP (Cloudflare, for example) answers
-/// with its default certificate, which still covers the original host.
+/// Legacy strategy: like [`mixed_case_payload`] it changes the handshake
+/// transcript and breaks TLS 1.3 `Finished` verification with real clients.
+/// Kept only for manual experiments; the `fake` strategy uses a similar name
+/// only for the fake packet.
 pub fn alias_payload(payload: &[u8], ch: &ClientHello) -> Option<Vec<u8>> {
     let offset = ch.sni_offset?;
     let len = ch.sni_len?;
@@ -419,6 +418,91 @@ pub fn alias_sni(packet: &[u8], ch: &ClientHello) -> Option<Vec<u8>> {
     let offset = payload_offset(packet)?;
     let modified = alias_payload(&packet[offset..], ch)?;
     with_payload(packet, offset, &modified)
+}
+
+/// Same-length host name that is not on DPI block lists, used by the fake
+/// ClientHello: `www.youtube.com` -> `aaaa.aaaaaaa.com`-style name ending in
+/// `.com`. Keeps every TLS length field intact.
+fn fake_name(len: usize) -> Vec<u8> {
+    if len > 4 {
+        let mut name = vec![b'a'; len - 4];
+        name.extend_from_slice(b".com");
+        name
+    } else {
+        vec![b'a'; len]
+    }
+}
+
+/// Replace the SNI in a ClientHello payload with a different same-length name
+/// for the fake packet. Unlike [`alias_payload`] this is always applied, even
+/// if the name already starts with `a`.
+pub fn fake_sni_payload(payload: &[u8], ch: &ClientHello) -> Option<Vec<u8>> {
+    let offset = ch.sni_offset?;
+    let len = ch.sni_len?;
+    let end = offset.checked_add(len)?;
+    if len == 0 || end > payload.len() {
+        return None;
+    }
+    let mut out = payload.to_vec();
+    out[offset..end].copy_from_slice(&fake_name(len));
+    Some(out)
+}
+
+/// Return a copy of the packet with the SNI replaced by a fake name; see
+/// [`fake_sni_payload`].
+pub fn fake_sni(packet: &[u8], ch: &ClientHello) -> Option<Vec<u8>> {
+    let offset = payload_offset(packet)?;
+    let modified = fake_sni_payload(&packet[offset..], ch)?;
+    with_payload(packet, offset, &modified)
+}
+
+/// Offset of the TCP header inside an IPv4/IPv6 packet.
+fn tcp_offset(packet: &[u8]) -> Option<usize> {
+    let ip_header_len = ip_header_len(packet)?;
+    packet::parse_tcp(packet, ip_header_len)?;
+    Some(ip_header_len)
+}
+
+/// Corrupt the TCP checksum without recalculating it. A `badsum` fake packet
+/// is dropped by the server (and by NAT devices that verify checksums), while
+/// the DPI sees a well-formed ClientHello and desynchronises its state.
+/// Callers must clear the `TCPChecksum` flag in the WinDivert address so the
+/// driver does not recompute the checksum before injection.
+pub fn corrupt_tcp_checksum(packet: &[u8]) -> Option<Vec<u8>> {
+    let tcp = tcp_offset(packet)?;
+    let field = tcp + 16;
+    if field + 2 > packet.len() {
+        return None;
+    }
+    let mut out = packet.to_vec();
+    out[field] ^= 0x5a;
+    out[field + 1] ^= 0xa5;
+    Some(out)
+}
+
+/// Shift the TCP sequence number by `delta` bytes (negative moves it before
+/// the window) and refresh checksums. The server rejects the fake packet as
+/// out-of-window while the DPI still parses it.
+pub fn shift_seq(packet: &[u8], delta: i32) -> Option<Vec<u8>> {
+    let tcp = tcp_offset(packet)?;
+    let parsed = packet::parse_tcp(packet, tcp)?;
+    let mut out = packet.to_vec();
+    let seq = parsed.seq.wrapping_add(delta as u32);
+    out[tcp + 4..tcp + 8].copy_from_slice(&seq.to_be_bytes());
+    packet::recalc_checksums(&mut out);
+    Some(out)
+}
+
+/// Clear the TCP ACK flag and refresh checksums (`datanoack` fooling).
+pub fn clear_ack_flag(packet: &[u8]) -> Option<Vec<u8>> {
+    let tcp = tcp_offset(packet)?;
+    if tcp + 14 > packet.len() {
+        return None;
+    }
+    let mut out = packet.to_vec();
+    out[tcp + 13] &= !(Tcp::ACK as u8);
+    packet::recalc_checksums(&mut out);
+    Some(out)
 }
 
 #[cfg(test)]
@@ -793,6 +877,52 @@ pub(crate) mod tests {
         let modified = alias_sni(&packet, &ch).expect("modified");
         let parsed = parse_client_hello(&modified[60..]).expect("ch");
         assert_eq!(parsed.sni.as_deref(), Some("aaaaaaaaaaa"));
+    }
+
+    #[test]
+    fn fake_sni_uses_a_different_same_length_name() {
+        let payload = real_client_hello();
+        let ch = parse_client_hello(&payload).expect("ch");
+        let fake = fake_sni_payload(&payload, &ch).expect("fake");
+        assert_eq!(fake.len(), payload.len());
+        let parsed = parse_client_hello(&fake).expect("fake ch");
+        let sni = parsed.sni.expect("fake sni");
+        assert_ne!(sni, "www.youtube.com");
+        assert_eq!(sni.len(), "www.youtube.com".len());
+        assert!(sni.ends_with(".com"));
+    }
+
+    #[test]
+    fn corrupt_tcp_checksum_breaks_the_checksum() {
+        let payload = real_client_hello();
+        let packet = ipv4_tls_packet(&payload);
+        let original = packet::parse_tcp(&packet, 20).expect("tcp");
+        let broken = corrupt_tcp_checksum(&packet).expect("broken");
+        let parsed = packet::parse_tcp(&broken, 20).expect("tcp");
+        assert_ne!(parsed.checksum, original.checksum);
+        // The IP header checksum is still valid.
+        assert_eq!(packet::parse_ipv4(&broken).unwrap().protocol, 6);
+    }
+
+    #[test]
+    fn shift_seq_moves_the_sequence_number() {
+        let payload = real_client_hello();
+        let packet = ipv4_tls_packet(&payload);
+        let original = packet::parse_tcp(&packet, 20).expect("tcp");
+        let shifted = shift_seq(&packet, -10_000).expect("shifted");
+        let parsed = packet::parse_tcp(&shifted, 20).expect("tcp");
+        assert_eq!(parsed.seq, original.seq.wrapping_sub(10_000));
+        assert_eq!(shifted.len(), packet.len());
+        assert_eq!(parsed.flags, original.flags);
+    }
+
+    #[test]
+    fn clear_ack_flag_removes_ack() {
+        let payload = real_client_hello();
+        let packet = ipv4_tls_packet(&payload);
+        let cleared = clear_ack_flag(&packet).expect("cleared");
+        let parsed = packet::parse_tcp(&cleared, 20).expect("tcp");
+        assert_eq!(parsed.flags & Tcp::ACK, 0);
     }
 
     #[test]

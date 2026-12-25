@@ -98,10 +98,10 @@ pub struct DpiConfig {
     pub enabled: bool,
     /// `smart` and `auto` pick a strategy per SNI host automatically: hosts
     /// reachable directly are left untouched, blocked ones get the first
-    /// working technique (case-mix, alias, split). `manual` uses the
+    /// working technique (disorder, fake, split). `manual` uses the
     /// configured strategy as-is.
     pub mode: String,
-    /// Strategy for manual mode: `auto`, `split`, `case`, `alias`, `fake`,
+    /// Strategy for manual mode: `auto`, `disorder`, `split`, `fake`,
     /// `none`, optionally with a parameter (`split:64`, `fake:2`).
     pub strategy: String,
     /// Destination ports to inspect. Empty means every TCP port, so browsers,
