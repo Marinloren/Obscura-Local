@@ -51,6 +51,26 @@ pub enum StrategyKind {
     /// stays intact, but a DPI that only parses the first TLS record loses
     /// the SNI.
     TlsRec,
+    /// Split with overlapping segments (zapret's `seqovl`): the second segment
+    /// repeats one byte of the first one, so a DPI reassembling by sequence
+    /// number sees a contradiction while the server drops the duplicate.
+    SeqOvl,
+    /// Same as [`StrategyKind::SeqOvl`] but the overlapping second segment is
+    /// sent first.
+    SeqOvlDisorder,
+    /// Split the ClientHello into many small segments (zapret's `multisplit`).
+    MultiSplit,
+    /// Send the first ClientHello byte as an urgent (OOB) segment before the
+    /// rest (zapret's `oob`).
+    Oob,
+    /// Fake ClientHello with a stale TCP timestamp option (`ts` fooling).
+    FakeTs,
+    /// Fake ClientHello (ts) followed by a split of the real one.
+    FakeTsSplit,
+    /// Fake ClientHello (ts) followed by a disorder split of the real one.
+    FakeTsDisorder,
+    /// Fake ClientHello (badsum) followed by `tlsrec` of the real one.
+    FakeTlsRec,
     /// Do not modify anything.
     None,
 }
@@ -79,8 +99,10 @@ impl Strategy {
 
     /// Parse a strategy from its textual form: `auto`, `split`, `split2`,
     /// `disorder`, `disorder2`, `fake`, `fake-badsum`, `fake-badseq`,
-    /// `fake-noack`, `fake-md5sig`, `fake-split`, `fake-disorder`,
-    /// `fake-md5sig-split`, `fake-md5sig-disorder`, `none`, optionally with
+    /// `fake-noack`, `fake-md5sig`, `fake-ts`, `fake-tlsrec`, `fake-split`,
+    /// `fake-disorder`, `fake-md5sig-split`, `fake-md5sig-disorder`,
+    /// `fake-badseq-split`, `fake-badseq-disorder`, `tlsrec`, `seqovl`,
+    /// `seqovl-disorder`, `multisplit`, `oob`, `none`, optionally with
     /// parameters (`split:64`, `fake:3`). `split2` and `disorder2` split
     /// after two TLS record bytes, as in zapret.
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
@@ -117,6 +139,16 @@ impl Strategy {
                 StrategyKind::FakeBadseqDisorder
             }
             "tlsrec" | "tls-rec" | "tlsrecord" => StrategyKind::TlsRec,
+            "seqovl" | "seq-ovl" | "seqovl-split" => StrategyKind::SeqOvl,
+            "seqovl-disorder" | "seqovl1" | "seq-ovl-disorder" => StrategyKind::SeqOvlDisorder,
+            "multisplit" | "multi-split" | "multisplit2" => StrategyKind::MultiSplit,
+            "oob" | "urgent" => StrategyKind::Oob,
+            "fake-ts" | "fakets" | "ts" => StrategyKind::FakeTs,
+            "fake-ts-split" | "ts-split" | "fake+ts+split" => StrategyKind::FakeTsSplit,
+            "fake-ts-disorder" | "ts-disorder" | "fake+ts+disorder" => {
+                StrategyKind::FakeTsDisorder
+            }
+            "fake-tlsrec" | "faketlsrec" | "fake+tlsrec" => StrategyKind::FakeTlsRec,
             "none" | "off" => StrategyKind::None,
             other => anyhow::bail!("unknown dpi strategy '{other}'"),
         };
@@ -139,12 +171,62 @@ impl Strategy {
                 | StrategyKind::FakeMd5SigDisorder
                 | StrategyKind::FakeBadseqSplit
                 | StrategyKind::FakeBadseqDisorder
-                | StrategyKind::TlsRec => strategy.position = parsed as usize,
+                | StrategyKind::FakeTsSplit
+                | StrategyKind::FakeTsDisorder
+                | StrategyKind::TlsRec
+                | StrategyKind::SeqOvl
+                | StrategyKind::SeqOvlDisorder => strategy.position = parsed as usize,
                 StrategyKind::Fake => strategy.ttl = parsed.clamp(1, 255) as u8,
                 _ => {}
             }
         }
         Ok(strategy)
+    }
+
+    /// Canonical textual form accepted by [`Strategy::parse`], used to store
+    /// learned strategies on disk.
+    pub fn to_text(self) -> String {
+        let name = match self.kind {
+            StrategyKind::Auto => "auto",
+            StrategyKind::Split => "split",
+            StrategyKind::Split1 => "split1",
+            StrategyKind::Disorder => "disorder",
+            StrategyKind::Disorder1 => "disorder1",
+            StrategyKind::Case => "case",
+            StrategyKind::Alias => "alias",
+            StrategyKind::Fake => "fake",
+            StrategyKind::FakeBadsum => "fake-badsum",
+            StrategyKind::FakeBadseq => "fake-badseq",
+            StrategyKind::FakeDataNoAck => "fake-noack",
+            StrategyKind::FakeMd5Sig => "fake-md5sig",
+            StrategyKind::FakeSplit => "fake-split",
+            StrategyKind::FakeDisorder => "fake-disorder",
+            StrategyKind::FakeMd5SigSplit => "fake-md5sig-split",
+            StrategyKind::FakeMd5SigDisorder => "fake-md5sig-disorder",
+            StrategyKind::FakeBadseqSplit => "fake-badseq-split",
+            StrategyKind::FakeBadseqDisorder => "fake-badseq-disorder",
+            StrategyKind::TlsRec => "tlsrec",
+            StrategyKind::SeqOvl => "seqovl",
+            StrategyKind::SeqOvlDisorder => "seqovl-disorder",
+            StrategyKind::MultiSplit => "multisplit",
+            StrategyKind::Oob => "oob",
+            StrategyKind::FakeTs => "fake-ts",
+            StrategyKind::FakeTsSplit => "fake-ts-split",
+            StrategyKind::FakeTsDisorder => "fake-ts-disorder",
+            StrategyKind::FakeTlsRec => "fake-tlsrec",
+            StrategyKind::None => "none",
+        };
+        if self.kind == StrategyKind::Fake {
+            if self.ttl != 0 {
+                return format!("{name}:{}", self.ttl);
+            }
+            return name.to_string();
+        }
+        if self.position != 0 {
+            format!("{name}:{}", self.position)
+        } else {
+            name.to_string()
+        }
     }
 
     /// Human readable description shown in the UI and logs.
@@ -214,6 +296,31 @@ impl Strategy {
             StrategyKind::TlsRec => {
                 format!("Разбиение ClientHello на две TLS-записи (позиция {})", self.position)
             }
+            StrategyKind::SeqOvl => {
+                "Разделение ClientHello с перекрытием сегментов (seqovl)".to_string()
+            }
+            StrategyKind::SeqOvlDisorder => {
+                "Перекрытие сегментов ClientHello в обратном порядке (seqovl-disorder)"
+                    .to_string()
+            }
+            StrategyKind::MultiSplit => {
+                "Разделение ClientHello на множество сегментов (multisplit)".to_string()
+            }
+            StrategyKind::Oob => {
+                "Вынос первого байта ClientHello в срочный сегмент (oob)".to_string()
+            }
+            StrategyKind::FakeTs => {
+                "Фейковый ClientHello с устаревшей опцией TCP timestamp (ts)".to_string()
+            }
+            StrategyKind::FakeTsSplit => {
+                "Фейковый ClientHello (ts) + разделение настоящего".to_string()
+            }
+            StrategyKind::FakeTsDisorder => {
+                "Фейковый ClientHello (ts) + обратный порядок сегментов".to_string()
+            }
+            StrategyKind::FakeTlsRec => {
+                "Фейковый ClientHello + две TLS-записи настоящего".to_string()
+            }
             StrategyKind::None => "Без модификации пакетов".to_string(),
         }
     }
@@ -247,6 +354,30 @@ impl Strategy {
                 position: 2,
                 ttl: 0,
             },
+            Strategy {
+                kind: StrategyKind::SeqOvl,
+                position: 2,
+                ttl: 0,
+            },
+            Strategy {
+                kind: StrategyKind::SeqOvlDisorder,
+                position: 2,
+                ttl: 0,
+            },
+            Strategy::new(StrategyKind::MultiSplit),
+            Strategy::new(StrategyKind::Oob),
+            Strategy {
+                kind: StrategyKind::FakeTsSplit,
+                position: 2,
+                ttl: 0,
+            },
+            Strategy {
+                kind: StrategyKind::FakeTsDisorder,
+                position: 2,
+                ttl: 0,
+            },
+            Strategy::new(StrategyKind::FakeTs),
+            Strategy::new(StrategyKind::FakeTlsRec),
             Strategy::new(StrategyKind::FakeBadseq),
             Strategy::new(StrategyKind::FakeBadsum),
             Strategy::new(StrategyKind::FakeMd5Sig),
@@ -331,6 +462,23 @@ mod tests {
         );
         assert_eq!(Strategy::parse("tlsrec").unwrap().kind, StrategyKind::TlsRec);
         assert_eq!(Strategy::parse("tlsrec:2").unwrap().position, 2);
+        assert_eq!(Strategy::parse("seqovl").unwrap().kind, StrategyKind::SeqOvl);
+        assert_eq!(
+            Strategy::parse("seqovl-disorder").unwrap().kind,
+            StrategyKind::SeqOvlDisorder
+        );
+        assert_eq!(Strategy::parse("multisplit").unwrap().kind, StrategyKind::MultiSplit);
+        assert_eq!(Strategy::parse("oob").unwrap().kind, StrategyKind::Oob);
+        assert_eq!(Strategy::parse("fake-ts").unwrap().kind, StrategyKind::FakeTs);
+        assert_eq!(Strategy::parse("fake-ts-split").unwrap().kind, StrategyKind::FakeTsSplit);
+        assert_eq!(
+            Strategy::parse("fake-ts-disorder").unwrap().kind,
+            StrategyKind::FakeTsDisorder
+        );
+        assert_eq!(
+            Strategy::parse("fake-tlsrec").unwrap().kind,
+            StrategyKind::FakeTlsRec
+        );
         assert_eq!(Strategy::parse("none").unwrap().kind, StrategyKind::None);
     }
 
@@ -378,6 +526,17 @@ mod tests {
         assert!(order
             .iter()
             .all(|strategy| !matches!(strategy.kind, StrategyKind::Case | StrategyKind::Alias)));
+    }
+
+    #[test]
+    fn to_text_round_trips_through_parse() {
+        for strategy in Strategy::auto_order() {
+            let parsed = Strategy::parse(&strategy.to_text()).expect("round trip");
+            assert_eq!(parsed, strategy, "text: {}", strategy.to_text());
+        }
+        assert_eq!(Strategy::parse("fake:5").unwrap().to_text(), "fake:5");
+        assert_eq!(Strategy::parse("split2").unwrap().to_text(), "split:2");
+        assert_eq!(Strategy::parse("none").unwrap().to_text(), "none");
     }
 
     #[test]

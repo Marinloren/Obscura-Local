@@ -275,11 +275,15 @@ struct ObscuraApp {
     leak_report: Option<LeakReport>,
     dpi: Option<DpiController>,
     dpi_busy: bool,
+    /// Set when the user stops the bypass while the engine is still starting:
+    /// the freshly created controller is stopped instead of being stored.
+    dpi_cancel_start: bool,
     dpi_auto_started: bool,
     dpi_ports_text: String,
     dpi_hosts_text: String,
     dpi_message: String,
     tray: Option<TrayIcon>,
+    tray_tooltip: String,
     tray_rx: mpsc::Receiver<TrayCommand>,
     quitting: bool,
 }
@@ -333,11 +337,13 @@ impl ObscuraApp {
             leak_report: None,
             dpi: None,
             dpi_busy: false,
+            dpi_cancel_start: false,
             dpi_auto_started: false,
             dpi_ports_text,
             dpi_hosts_text,
             dpi_message: String::new(),
             tray,
+            tray_tooltip: "Obscura Local — обход DPI".to_string(),
             tray_rx,
             quitting: false,
         }
@@ -693,7 +699,17 @@ impl ObscuraApp {
                 Pending::Dpi(result) => {
                     self.dpi_busy = false;
                     match result {
+                        Ok(mut controller) if self.dpi_cancel_start || self.quitting => {
+                            // The user stopped the bypass (or quit) while the
+                            // engine was still starting: do not keep it alive.
+                            controller.stop();
+                            self.dpi_cancel_start = false;
+                            self.dpi_message = "Движок остановлен".to_string();
+                            self.status = "Обход DPI остановлен".to_string();
+                            self.logger.info("DPI engine stopped (start cancelled)");
+                        }
                         Ok(controller) => {
+                            self.dpi_cancel_start = false;
                             let status = controller.status();
                             self.dpi_message = format!(
                                 "{} — {}",
@@ -709,6 +725,9 @@ impl ObscuraApp {
                                 self.dpi_message
                             );
                             self.logger.info(self.status.clone());
+                            self.logger.info(
+                                "DPI: перезапустите браузер, чтобы он пересоздал соединения с новым обходом",
+                            );
                             self.dpi = Some(controller);
                         }
                         Err(error) => {
@@ -738,21 +757,32 @@ impl ObscuraApp {
         let config = self.config.clone();
         let logger = self.logger.clone();
         let tx = self.pending_tx.clone();
+        let cache_path = self.config_path.with_file_name("dpi-cache.toml");
+        self.dpi_cancel_start = false;
         self.dpi_busy = true;
         self.dpi_message = "Проверка доступа и запуск движка…".to_string();
         self.status = "Проверка доступа и подбор стратегии обхода DPI…".to_string();
         std::thread::spawn(move || {
-            let result = DpiController::start(&config, logger).map_err(|e| e.to_string());
+            let result = DpiController::start_with_cache(&config, logger, Some(cache_path))
+                .map_err(|e| e.to_string());
             let _ = tx.send(Pending::Dpi(result));
         });
     }
 
     fn stop_dpi(&mut self) {
+        if self.dpi_busy {
+            // Cancel a start that is still in progress: `poll_pending` will
+            // stop the controller as soon as it arrives.
+            self.dpi_cancel_start = true;
+        }
         if let Some(mut controller) = self.dpi.take() {
             controller.stop();
             self.dpi_message = "Движок остановлен".to_string();
             self.status = "Обход DPI остановлен".to_string();
             self.logger.info("DPI engine stopped");
+            self.logger.info(
+                "DPI: перехват снят; уже открытые соединения браузера могут жить до перезапуска — закройте браузер или вкладки",
+            );
         }
     }
 
@@ -794,6 +824,25 @@ impl ObscuraApp {
         }
     }
 
+    /// Delete the learned strategy cache and restart the engine so it starts
+    /// probing from scratch (useful after a network change).
+    fn clear_strategy_cache(&mut self) {
+        let path = self.config_path.with_file_name("dpi-cache.toml");
+        self.dpi_message = match std::fs::remove_file(&path) {
+            Ok(()) => format!("Кэш стратегий удалён: {}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                "Кэш стратегий уже пуст".to_string()
+            }
+            Err(error) => format!("Не удалось удалить кэш стратегий: {error}"),
+        };
+        self.status = self.dpi_message.clone();
+        self.logger.info(self.dpi_message.clone());
+        if self.dpi.is_some() {
+            self.stop_dpi();
+            self.start_dpi();
+        }
+    }
+
     fn show_window(&self, ctx: &egui::Context) {
         self.logger.info("Трей: показываю окно");
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -807,7 +856,7 @@ impl ObscuraApp {
             match command {
                 TrayCommand::Show => self.show_window(ctx),
                 TrayCommand::Toggle => {
-                    if self.dpi.is_some() {
+                    if self.dpi.is_some() || self.dpi_busy {
                         self.stop_dpi();
                     } else {
                         self.start_dpi();
@@ -901,6 +950,21 @@ impl eframe::App for ObscuraApp {
         self.poll_pending();
         self.refresh_service_state();
         self.poll_tray(ctx);
+        // Keep the tray tooltip in sync so the user can see at a glance
+        // whether the bypass is still running while the window is hidden.
+        if let Some(tray) = &self.tray {
+            let tooltip = if self.dpi.is_some() {
+                "Obscura Local — обход DPI включён"
+            } else if self.dpi_busy {
+                "Obscura Local — запуск обхода…"
+            } else {
+                "Obscura Local — обход DPI выключен"
+            };
+            if self.tray_tooltip != tooltip {
+                self.tray_tooltip = tooltip.to_string();
+                let _ = tray.set_tooltip(Some(tooltip));
+            }
+        }
         // The window close button hides the app to the tray while the bypass
         // keeps running. Use "Выход" in the tray menu to really quit.
         if ctx.input(|i| i.viewport().close_requested())
@@ -1081,6 +1145,15 @@ impl ObscuraApp {
                     {
                         ui.add_space(4.0);
                         ui.colored_label(MUTED, &self.dpi_message);
+                    }
+                    if self.tray.is_some() {
+                        ui.add_space(6.0);
+                        ui.colored_label(
+                            MUTED,
+                            "Закрытие окна сворачивает программу в трей — обход продолжает \
+                             работать. Полный выход — «Выход» в меню иконки в трее. После \
+                             включения или выключения обхода перезапустите браузер.",
+                        );
                     }
 
                     ui.add_space(16.0);
@@ -1412,7 +1485,15 @@ impl ObscuraApp {
                             "fake-split",
                             "fake-disorder",
                             "fake",
+                            "fake-ts",
+                            "fake-ts-split",
+                            "fake-ts-disorder",
+                            "fake-tlsrec",
                             "tlsrec",
+                            "seqovl",
+                            "seqovl-disorder",
+                            "multisplit",
+                            "oob",
                             "split",
                             "split2",
                             "split1",
@@ -1465,17 +1546,21 @@ impl ObscuraApp {
             MUTED,
             "В режимах smart и auto для каждого домена (SNI) автоматически \
              подбирается рабочая техника за ~1 секунду: доступные напрямую сайты \
-             не трогаются, для заблокированных проверяются fake с фейковым \
-             ClientHello для www.google.com (badseq, badsum, md5sig, низкий TTL; \
-             фейк строится из ClientHello браузера и сохраняет его TLS-отпечаток), \
-             fake+split2 / fake+disorder2 (разрыв после 1–2 байт TLS-записи), \
-             tlsrec (handshake в двух TLS-записях), split2, disorder2 и другие \
-             комбинации. Содержимое настоящего ClientHello не меняется, поэтому \
-             TLS-рукопожатие (включая TLS 1.3) остаётся целым, а выбранная \
-             стратегия кэшируется по домену и его базовому домену (например, \
-             для всех rr*.googlevideo.com). В ручном режиме выбранная стратегия \
-             применяется ко всем доменам. Порты: пусто — все TCP-порты \
-             (браузеры, игры, приложения). Обход действует на IPv4 и IPv6.",
+             не трогаются, для заблокированных параллельно проверяются fake с \
+             фейковым ClientHello для www.google.com (badseq с большим сдвигом, \
+             badsum, md5sig, ts, низкий TTL; фейк строится из ClientHello браузера \
+             и сохраняет его TLS-отпечаток), fake+split2 / fake+disorder2 (разрыв \
+             после 1–2 байт TLS-записи), tlsrec (handshake в двух TLS-записях), \
+             seqovl (перекрытие сегментов), multisplit, oob и другие комбинации. \
+             Если быстрый подбор не подтвердил стратегию, применяется лучшая \
+             известная (обычно fake+split2), а фоновая проба продолжает искать до \
+             5 секунд и при успехе повторно отправляет ClientHello. Найденная \
+             стратегия запоминается в dpi-cache.toml рядом с конфигом и \
+             применяется сразу после перезапуска — без новой настройки. \
+             Содержимое настоящего ClientHello не меняется, поэтому \
+             TLS-рукопожатие (включая TLS 1.3) остаётся целым. В ручном режиме \
+             выбранная стратегия применяется ко всем доменам. Порты: пусто — все \
+             TCP-порты (браузеры, игры, приложения). Обход действует на IPv4 и IPv6.",
         );
         ui.add_space(4.0);
         ui.label("Домены (SNI), по одному на строку. Пусто — все домены:");
@@ -1488,6 +1573,9 @@ impl ObscuraApp {
         ui.horizontal(|ui| {
             if ui.button("Сохранить параметры обхода").clicked() {
                 self.save_dpi_config();
+            }
+            if ui.button("Сбросить кэш стратегий").clicked() {
+                self.clear_strategy_cache();
             }
         });
         ui.add_space(4.0);

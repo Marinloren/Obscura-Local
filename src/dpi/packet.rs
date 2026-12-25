@@ -55,6 +55,7 @@ impl Tcp {
     pub const SYN: u16 = 0x002;
     pub const PSH: u16 = 0x008;
     pub const ACK: u16 = 0x010;
+    pub const URG: u16 = 0x020;
 
     pub fn has_psh(self) -> bool {
         self.flags & Self::PSH != 0

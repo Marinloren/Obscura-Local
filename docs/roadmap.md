@@ -215,12 +215,44 @@
 - The "no strategy confirmed" warning now reports the number of candidates
   and resolved addresses for diagnostics.
 
+## 1.5.4 — badseq fix, second-echelon techniques, persistent cache, reliable stop
+- Feedback on 1.5.3: YouTube video hosts (`rr*.googlevideo.com`) still did not
+  play, and YouTube kept loading with the app "off".
+- `badseq` fooling now shifts the sequence number by -0x10000000 (zapret's
+  value) instead of -10000: the small shift could fall inside a large TCP
+  receive window (Google GGC servers use big windows), so the server accepted
+  the fake segment and dropped the real ClientHello. Applies to `fake-badseq`,
+  `fake-badseq-split` and `fake-badseq-disorder`.
+- Probe timing: the 800 ms per-address cap was removed; the overall probe
+  timeout is split between the resolved addresses (single address gets the full
+  5 s background timeout), connect cap raised to 1.5 s. Fast budget stays
+  750 ms (~1 s worst-case hold).
+- Fallback when no probe is confirmed is the last strategy that worked
+  (`preferred`) or `fake-badseq-split:1` instead of `disorder`.
+- Second-echelon techniques added to the parallel probe and manual strategies:
+  `seqovl`/`seqovl-disorder` (one-byte overlap), `multisplit` (cuts at
+  1,2,4,8,…), `oob` (URG first byte), `fake-ts`/`fake-ts-split`/
+  `fake-ts-disorder` (stale TCP timestamp option, PAWS fooling) and
+  `fake-tlsrec`.
+- Learned strategies are persisted in `dpi-cache.toml` next to the config and
+  preloaded at startup, so a restart applies the proven strategy immediately.
+  The GUI has a "Сбросить кэш стратегий" button (deletes the cache and
+  restarts detection).
+- Reliable stop: `Backend::close` releases the WinDivert handle after the
+  engine thread is joined, even if background probe threads still hold an
+  `Arc` to the backend (`WinDivertBackend` now keeps the handle in an atomic
+  and closes it exactly once). Background probes check the stop flag and do
+  not replay or log after stop. The GUI cancels a start that is stopped while
+  `dpi_busy`, updates the tray tooltip with the bypass state, and explains
+  that closing the window hides the app to the tray (the bypass keeps
+  running) and that the browser should be restarted after toggling.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.
 - Optional DNS-over-QUIC upstream.
-- More DPI strategies (ts fooling, multisplit/seqovl/oob, per-host
-  strategy overrides).
+- Per-host strategy overrides in the config; more fooling combinations if
+  the network requires them.
 
 ## Not promised
 No local-only design can provide a remote egress route or guarantee bypass of

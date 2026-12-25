@@ -207,20 +207,25 @@ pub fn probe_addrs(
         return false;
     };
 
-    // Per-address budget: the overall timeout may cover several addresses, so
-    // one dead IP must not consume the whole budget.
-    const ADDR_TIMEOUT: Duration = Duration::from_millis(800);
+    // Per-address budget: split the overall timeout between the addresses, so
+    // one dead IP cannot consume the whole budget. With a single address the
+    // probe gets the full timeout — throttled Google GGC nodes may take
+    // several seconds to finish the handshake.
+    let per_addr = (timeout / addrs.len() as u32).max(Duration::from_millis(250));
     let deadline = Instant::now() + timeout;
     for &addr in addrs {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
-        let attempt = remaining.min(ADDR_TIMEOUT);
+        let attempt = remaining.min(per_addr);
         let attempt_deadline = Instant::now() + attempt;
-        let Some((mut stream, _port_guard)) =
-            connect_probe(addr, attempt.min(Duration::from_millis(600)), ports, strategy)
-        else {
+        let Some((mut stream, _port_guard)) = connect_probe(
+            addr,
+            attempt.min(Duration::from_millis(1500)),
+            ports,
+            strategy,
+        ) else {
             continue;
         };
         let attempt_left = attempt_deadline.saturating_duration_since(Instant::now());

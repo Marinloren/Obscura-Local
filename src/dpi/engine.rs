@@ -1,6 +1,7 @@
 //! DPI engine: orchestration, statistics and the auto-probe selector.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -34,6 +35,10 @@ pub trait Backend: Send + Sync {
     fn send(&self, packet: &Packet) -> Result<()>;
     /// Unblock a pending `recv` call.
     fn shutdown(&self);
+    /// Release the underlying packet capture handle immediately. Called after
+    /// the engine thread has been joined, so background probe threads that
+    /// still hold an `Arc<dyn Backend>` can no longer keep the capture alive.
+    fn close(&self) {}
 }
 
 /// Parameters the engine works with.
@@ -143,6 +148,11 @@ struct EngineInner {
     last_held: Mutex<HashMap<String, Packet>>,
     /// Last strategy that worked in per-host mode; tried first for new hosts.
     preferred: Mutex<Option<Strategy>>,
+    /// Shared stop flag: background probes check it so a stopped engine does
+    /// not send anything or log late results.
+    stop: Arc<AtomicBool>,
+    /// File where learned host strategies are persisted between runs.
+    cache_path: Mutex<Option<PathBuf>>,
 }
 
 /// The running DPI engine.
@@ -172,8 +182,29 @@ impl Engine {
             pending: Mutex::new(Vec::new()),
             last_held: Mutex::new(HashMap::new()),
             preferred: Mutex::new(None),
+            stop: Arc::clone(&stop),
+            cache_path: Mutex::new(None),
         });
         Self { inner, stop }
+    }
+
+    /// Use `path` to persist learned per-host strategies.
+    pub fn set_cache_path(&self, path: PathBuf) {
+        if let Ok(mut slot) = self.inner.cache_path.lock() {
+            *slot = Some(path);
+        }
+    }
+
+    /// Preload previously learned strategies (host or base domain -> strategy)
+    /// so the first ClientHello after a restart is handled without a probe.
+    pub fn preload_host_cache(&self, entries: &[(String, Strategy)]) {
+        if let Ok(mut cache) = self.inner.host_cache.lock() {
+            for (host, strategy) in entries {
+                if strategy.kind != StrategyKind::None {
+                    cache.insert(host.clone(), HostState::Ready(*strategy));
+                }
+            }
+        }
     }
 
     /// Process packets until stopped or the backend is shut down.
@@ -283,7 +314,8 @@ impl EngineInner {
         }
     }
 
-    /// Remember an active strategy for the host and its base domain.
+    /// Remember an active strategy for the host and its base domain, and
+    /// persist the learned cache so the next run skips probing.
     fn remember(&self, key: &str, strategy: Strategy) {
         if strategy.kind == StrategyKind::None {
             return;
@@ -292,6 +324,44 @@ impl EngineInner {
             if let Ok(mut cache) = self.host_cache.lock() {
                 cache.insert(base, HostState::Ready(strategy));
             }
+        }
+        self.persist_cache();
+    }
+
+    /// Write all confirmed host/base-domain strategies to the cache file.
+    fn persist_cache(&self) {
+        let path = self
+            .cache_path
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        let Some(path) = path else {
+            return;
+        };
+        let entries = self
+            .host_cache
+            .lock()
+            .ok()
+            .map(|cache| {
+                cache
+                    .iter()
+                    .filter_map(|(host, state)| match state {
+                        HostState::Ready(strategy)
+                            if strategy.kind != StrategyKind::None
+                                && strategy.kind != StrategyKind::Auto =>
+                        {
+                            Some((host.clone(), *strategy))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if let Err(error) = save_strategy_cache(&path, &entries) {
+            self.logger.warn(format!(
+                "DPI: не удалось сохранить кэш стратегий {}: {error}",
+                path.display()
+            ));
         }
     }
 
@@ -302,6 +372,9 @@ impl EngineInner {
             .name("dpi-probe".to_string())
             .spawn(move || {
                 let detection = detect_host_strategy(&sni, &inner);
+                if inner.stop.load(Ordering::SeqCst) {
+                    return;
+                }
                 let strategy = detection.strategy;
                 if detection.confirmed && strategy.kind != StrategyKind::None {
                     if let Ok(mut preferred) = inner.preferred.lock() {
@@ -327,6 +400,9 @@ impl EngineInner {
                             let Ok(strategy) = receiver.recv() else {
                                 return;
                             };
+                            if inner.stop.load(Ordering::SeqCst) {
+                                return;
+                            }
                             if strategy.kind == StrategyKind::None {
                                 return;
                             }
@@ -622,7 +698,7 @@ impl EngineInner {
             StrategyKind::FakeBadseq => {
                 let fake = self
                     .fake_packet(packet, &client_hello, payload)
-                    .and_then(|data| tls::shift_seq(&data, -10_000));
+                    .and_then(|data| tls::shift_seq(&data, BADSEQ_SHIFT));
                 self.send_fake(packet, fake, false);
                 self.pass(packet);
                 self.bump(|stats| stats.packets_modified += 1);
@@ -690,7 +766,7 @@ impl EngineInner {
             StrategyKind::FakeBadseqSplit | StrategyKind::FakeBadseqDisorder => {
                 let fake = self
                     .fake_packet(packet, &client_hello, payload)
-                    .and_then(|data| tls::shift_seq(&data, -10_000));
+                    .and_then(|data| tls::shift_seq(&data, BADSEQ_SHIFT));
                 self.send_fake(packet, fake, false);
                 let disorder = strategy.kind == StrategyKind::FakeBadseqDisorder;
                 let position = if strategy.position == 0 {
@@ -730,6 +806,110 @@ impl EngineInner {
                                 self.pass(packet);
                             }
                         }
+                    }
+                    None => {
+                        self.bump(|stats| stats.errors += 1);
+                        self.pass(packet);
+                    }
+                }
+            }
+            StrategyKind::FakeTs | StrategyKind::FakeTsSplit | StrategyKind::FakeTsDisorder => {
+                // Stale TCP timestamp option: servers with PAWS drop the
+                // fake, the DPI still reads the Google ClientHello.
+                let fake = self
+                    .fake_packet(packet, &client_hello, payload)
+                    .and_then(|data| tls::add_ts_option(&data));
+                self.send_fake(packet, fake, false);
+                if strategy.kind == StrategyKind::FakeTs {
+                    self.pass(packet);
+                    self.bump(|stats| stats.packets_modified += 1);
+                } else {
+                    let disorder = strategy.kind == StrategyKind::FakeTsDisorder;
+                    let position = if strategy.position == 0 {
+                        2
+                    } else {
+                        strategy.position
+                    }
+                    .min(payload.len().saturating_sub(1));
+                    match tls::split_segment(&packet.data, position) {
+                        Some((first, second)) => {
+                            self.send_segments(packet, first, second, disorder)
+                        }
+                        None => {
+                            self.bump(|stats| stats.errors += 1);
+                            self.pass(packet);
+                        }
+                    }
+                }
+            }
+            StrategyKind::FakeTlsRec => {
+                let fake = self
+                    .fake_packet(packet, &client_hello, payload)
+                    .and_then(|data| tls::corrupt_tcp_checksum(&data));
+                self.send_fake(packet, fake, true);
+                let position = if strategy.position == 0 {
+                    1
+                } else {
+                    strategy.position
+                };
+                let modified = tls::tls_record_split(payload, position)
+                    .and_then(|split| tls::replace_payload(&packet.data, &split));
+                match modified {
+                    Some(data) => match self.backend.send(&Packet {
+                        data,
+                        addr: packet.addr.clone(),
+                    }) {
+                        Ok(()) => self.bump(|stats| stats.packets_modified += 1),
+                        Err(_) => {
+                            self.bump(|stats| stats.errors += 1);
+                            self.pass(packet);
+                        }
+                    },
+                    None => {
+                        self.bump(|stats| stats.errors += 1);
+                        self.pass(packet);
+                    }
+                }
+            }
+            StrategyKind::SeqOvl | StrategyKind::SeqOvlDisorder => {
+                let disorder = strategy.kind == StrategyKind::SeqOvlDisorder;
+                let position = if strategy.position == 0 {
+                    2
+                } else {
+                    strategy.position
+                }
+                .min(payload.len().saturating_sub(1));
+                match tls::split_segment_overlap(&packet.data, position, 1) {
+                    Some((first, second)) => self.send_segments(packet, first, second, disorder),
+                    None => {
+                        self.bump(|stats| stats.errors += 1);
+                        self.pass(packet);
+                    }
+                }
+            }
+            StrategyKind::MultiSplit => {
+                // Cut the ClientHello at exponentially growing offsets; each
+                // segment is sent separately in order.
+                let mut positions = Vec::new();
+                let mut cut = 1usize;
+                while cut < payload.len() && cut <= 512 {
+                    positions.push(cut);
+                    cut *= 2;
+                }
+                match tls::split_multi(&packet.data, &positions) {
+                    Some(segments) => self.send_many(packet, &segments),
+                    None => {
+                        self.bump(|stats| stats.errors += 1);
+                        self.pass(packet);
+                    }
+                }
+            }
+            StrategyKind::Oob => {
+                // First byte as an urgent segment, then the rest.
+                match tls::split_segment(&packet.data, 1) {
+                    Some((first, second)) => {
+                        let first = tls::set_urgent(&first, 1).unwrap_or(first);
+                        self.send_many(packet, &[first, second]);
                     }
                     None => {
                         self.bump(|stats| stats.errors += 1);
@@ -819,6 +999,33 @@ impl EngineInner {
         self.bump(|stats| stats.packets_modified += 1);
     }
 
+    /// Send a pre-built list of segments in order (multisplit, oob).
+    fn send_many(&self, packet: &Packet, segments: &[Vec<u8>]) {
+        if segments.is_empty() {
+            self.bump(|stats| stats.errors += 1);
+            self.pass(packet);
+            return;
+        }
+        for (index, segment) in segments.iter().enumerate() {
+            if self
+                .backend
+                .send(&Packet {
+                    data: segment.clone(),
+                    addr: packet.addr.clone(),
+                })
+                .is_err()
+            {
+                self.bump(|stats| stats.errors += 1);
+                if index == 0 {
+                    // Nothing was sent yet: keep the original packet.
+                    self.pass(packet);
+                }
+                return;
+            }
+        }
+        self.bump(|stats| stats.packets_modified += 1);
+    }
+
     /// Inject a fake packet if it was built, repeated [`FAKE_REPEATS`] times
     /// like zapret's `--dpi-desync-repeats` so the DPI definitely processes a
     /// fake before the real ClientHello arrives. With `clear_checksum` the
@@ -880,6 +1087,12 @@ impl EngineInner {
 /// real ClientHello arrives, and a burst of 11 makes that reliable.
 const FAKE_REPEATS: usize = 11;
 
+/// Sequence-number shift for `badseq` fooling. zapret uses a shift far
+/// outside any TCP receive window (-0x10000000): a smaller shift such as
+/// -10000 can fall inside a large window (Google GGC servers use big windows),
+/// so the server accepts the fake segment and the real ClientHello is lost.
+const BADSEQ_SHIFT: i32 = -0x1000_0000;
+
 /// Clear the `TCPChecksum` bit in a WinDivert address.
 ///
 /// `WINDIVERT_ADDRESS` starts with an 8-byte timestamp followed by a 64-bit
@@ -933,6 +1146,42 @@ fn base_domain(host: &str) -> Option<String> {
     Some(last_two)
 }
 
+/// Save learned host strategies (host or base domain -> strategy) as a TOML
+/// map. Failures are reported to the caller (and logged), never fatal.
+pub fn save_strategy_cache(path: &Path, entries: &[(String, Strategy)]) -> Result<()> {
+    let mut map = BTreeMap::new();
+    for (host, strategy) in entries {
+        map.insert(host.clone(), strategy.to_text());
+    }
+    let body = toml::to_string(&map).context("cannot serialize strategy cache")?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    std::fs::write(path, body)
+        .with_context(|| format!("cannot write strategy cache {}", path.display()))
+}
+
+/// Load learned host strategies from disk. Missing or malformed entries are
+/// ignored, so a broken cache never prevents the bypass from starting.
+pub fn load_strategy_cache(path: &Path) -> Vec<(String, Strategy)> {
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(map) = toml::from_str::<BTreeMap<String, String>>(&body) else {
+        return Vec::new();
+    };
+    map.into_iter()
+        .filter_map(|(host, text)| {
+            Strategy::parse(&text)
+                .ok()
+                .filter(|strategy| strategy.kind != StrategyKind::None)
+                .map(|strategy| (host.to_ascii_lowercase(), strategy))
+        })
+        .collect()
+}
+
 /// A backend that does nothing; used when the platform is unsupported or in
 /// tests.
 #[allow(dead_code)]
@@ -971,7 +1220,13 @@ impl DpiController {
     ///   independently.
     /// * `manual` — use the configured strategy as-is (or pick one globally
     ///   with `auto` by probing `probe_host`).
-    pub fn start(config: &Config, log: Logger) -> Result<Self> {
+    /// Start the engine and store learned host strategies in `cache_path`
+    /// (if any), so the next run applies them immediately.
+    pub fn start_with_cache(
+        config: &Config,
+        log: Logger,
+        cache_path: Option<PathBuf>,
+    ) -> Result<Self> {
         let dpi = &config.dpi;
         let smart = dpi.mode.eq_ignore_ascii_case("smart");
         let manual = dpi.mode.eq_ignore_ascii_case("manual");
@@ -1017,6 +1272,18 @@ impl DpiController {
             log.clone(),
             Arc::clone(&probe_ports),
         );
+        if let Some(path) = &cache_path {
+            engine.set_cache_path(path.clone());
+            let learned = load_strategy_cache(path);
+            if !learned.is_empty() {
+                log.info(format!(
+                    "DPI: загружено выученных стратегий из кэша: {} ({})",
+                    learned.len(),
+                    path.display()
+                ));
+            }
+            engine.preload_host_cache(&learned);
+        }
         let handle = std::thread::Builder::new()
             .name("dpi-engine".to_string())
             .spawn(move || engine.run())
@@ -1054,11 +1321,19 @@ impl DpiController {
     /// Stop the engine and wait for the thread to finish.
     pub fn stop(&mut self) {
         self.running.store(true, Ordering::SeqCst);
-        if let Some(backend) = self.backend.take() {
+        let backend = self.backend.take();
+        if let Some(backend) = &backend {
             backend.shutdown();
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
+        }
+        // Close the capture handle after the engine thread is joined. Probe
+        // threads may still hold an Arc to the backend for a few seconds, so
+        // dropping our Arc alone would keep WinDivert attached; `close` makes
+        // the capture stop immediately.
+        if let Some(backend) = backend {
+            backend.close();
         }
         // The monitor notices the stop flag within 500 ms; detaching avoids
         // blocking the UI while it may still be finishing a probe.
@@ -1180,6 +1455,16 @@ fn auto_probe_candidates() -> Vec<Strategy> {
         // DPI that only parses the first record loses the SNI.
         position(StrategyKind::TlsRec, 1),
         position(StrategyKind::TlsRec, 2),
+        // Second-echelon techniques for networks where the TSPU assembles
+        // the TCP stream by sequence number or rejects single splits.
+        position(StrategyKind::SeqOvl, 2),
+        position(StrategyKind::SeqOvlDisorder, 2),
+        Strategy::new(StrategyKind::MultiSplit),
+        Strategy::new(StrategyKind::Oob),
+        position(StrategyKind::FakeTsSplit, 2),
+        position(StrategyKind::FakeTsDisorder, 2),
+        Strategy::new(StrategyKind::FakeTs),
+        Strategy::new(StrategyKind::FakeTlsRec),
         Strategy::new(StrategyKind::FakeMd5SigSplit),
         Strategy::new(StrategyKind::FakeMd5SigDisorder),
         position(StrategyKind::FakeSplit, 2),
@@ -1237,11 +1522,13 @@ fn detect_host_strategy(sni: &str, inner: &EngineInner) -> Detection {
     // Worst-case hold: DIRECT_TIMEOUT + FAST_BUDGET ≈ 1.0 s.
     const DIRECT_TIMEOUT: Duration = Duration::from_millis(250);
     const FAST_BUDGET: Duration = Duration::from_millis(750);
-    const PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+    // The background probe keeps listening much longer: throttled Google GGC
+    // nodes may complete the handshake only after a few seconds.
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(5000);
     let ports = &inner.probe_ports;
     let addrs = Arc::new(probe::resolve_host(sni));
     if addrs.is_empty() {
-        let fallback = Strategy::new(StrategyKind::Disorder);
+        let fallback = fallback_strategy(inner);
         inner.logger.warn(format!(
             "DPI: {sni} — не удалось разрешить хост, применяю {}",
             fallback.describe()
@@ -1303,7 +1590,7 @@ fn detect_host_strategy(sni: &str, inner: &EngineInner) -> Detection {
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             // Every candidate failed quickly: nothing to wait for.
-            let fallback = Strategy::new(StrategyKind::Disorder);
+            let fallback = fallback_strategy(inner);
             inner.logger.warn(format!(
                 "DPI: {sni} — ни одна из {} стратегий не прошла проверку (адресов: {}), применяю {}",
                 candidate_count,
@@ -1317,7 +1604,7 @@ fn detect_host_strategy(sni: &str, inner: &EngineInner) -> Detection {
             }
         }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            let fallback = Strategy::new(StrategyKind::Disorder);
+            let fallback = fallback_strategy(inner);
             inner.logger.warn(format!(
                 "DPI: {sni} — за {} мс ни одна из {} стратегий не подтверждена (адресов: {}), применяю {} (проба продолжается в фоне)",
                 FAST_BUDGET.as_millis(),
@@ -1332,6 +1619,22 @@ fn detect_host_strategy(sni: &str, inner: &EngineInner) -> Detection {
             }
         }
     }
+}
+
+/// Strategy used when no probe passed: the one that already worked for a
+/// previous host, otherwise zapret's best YouTube/googlevideo combination
+/// (`fake,split2` with badseq fooling) instead of a plain disorder.
+fn fallback_strategy(inner: &EngineInner) -> Strategy {
+    inner
+        .preferred
+        .lock()
+        .ok()
+        .and_then(|preferred| *preferred)
+        .unwrap_or(Strategy {
+            kind: StrategyKind::FakeBadseqSplit,
+            position: 1,
+            ttl: 0,
+        })
 }
 
 /// Try each strategy from [`Strategy::auto_order`] until one works.
@@ -1397,6 +1700,7 @@ fn try_strategy(dpi: &DpiConfig, strategy: Strategy, log: &Logger) -> Result<boo
     stop.store(true, Ordering::SeqCst);
     backend.shutdown();
     let _ = handle.join();
+    backend.close();
 
     if ok {
         log.info(format!("DPI: стратегия {} работает", strategy.describe()));
@@ -2120,6 +2424,20 @@ mod tests {
             position: 2,
             ttl: 0,
         }));
+        assert!(candidates.contains(&Strategy {
+            kind: StrategyKind::SeqOvl,
+            position: 2,
+            ttl: 0,
+        }));
+        assert!(candidates.contains(&Strategy {
+            kind: StrategyKind::SeqOvlDisorder,
+            position: 2,
+            ttl: 0,
+        }));
+        assert!(candidates.contains(&Strategy::new(StrategyKind::MultiSplit)));
+        assert!(candidates.contains(&Strategy::new(StrategyKind::Oob)));
+        assert!(candidates.contains(&Strategy::new(StrategyKind::FakeTs)));
+        assert!(candidates.contains(&Strategy::new(StrategyKind::FakeTlsRec)));
         assert!(candidates.iter().all(|strategy| strategy.is_active()));
         assert!(candidates
             .iter()
@@ -2207,6 +2525,217 @@ mod tests {
         engine.inner.flush_pending();
         assert_eq!(backend.sent_packets().len(), 2, "the held packet was split");
         assert!(engine.inner.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn badseq_shift_moves_the_fake_far_outside_the_window() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = RecordingBackend::new();
+        let engine = engine_with(Strategy::new(StrategyKind::FakeBadseq), &backend);
+        engine.inner.process(&Packet {
+            data: original,
+            addr: vec![0u8; 64],
+        });
+        let sent = backend.sent_packets();
+        let fake_tcp = packet::parse_tcp(&sent[0], 20).expect("tcp");
+        assert_eq!(fake_tcp.seq, 1000u32.wrapping_add(BADSEQ_SHIFT as u32));
+        assert!(BADSEQ_SHIFT <= -0x1000_0000);
+    }
+
+    #[test]
+    fn seqovl_sends_overlapping_segments() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = RecordingBackend::new();
+        let engine = engine_with(
+            Strategy {
+                kind: StrategyKind::SeqOvl,
+                position: 2,
+                ttl: 0,
+            },
+            &backend,
+        );
+        engine.inner.process(&Packet {
+            data: original,
+            addr: vec![0u8; 64],
+        });
+        let sent = backend.sent_packets();
+        assert_eq!(sent.len(), 2);
+        let first = packet::parse_tcp(&sent[0], 20).expect("tcp");
+        let second = packet::parse_tcp(&sent[1], 20).expect("tcp");
+        assert_eq!(first.seq, 1000);
+        assert_eq!(second.seq, 1001, "the second segment overlaps by one byte");
+        assert_eq!(&sent[0][40..], &payload[..2]);
+        assert_eq!(&sent[1][40..], &payload[1..]);
+    }
+
+    #[test]
+    fn multisplit_sends_several_segments_in_order() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = RecordingBackend::new();
+        let engine = engine_with(Strategy::new(StrategyKind::MultiSplit), &backend);
+        engine.inner.process(&Packet {
+            data: original,
+            addr: vec![0u8; 64],
+        });
+        let sent = backend.sent_packets();
+        assert!(sent.len() >= 5, "exponential cuts produce many segments");
+        let mut joined = Vec::new();
+        let mut expected_seq = 1000u32;
+        for segment in &sent {
+            let tcp = packet::parse_tcp(segment, 20).expect("tcp");
+            assert_eq!(tcp.seq, expected_seq);
+            joined.extend_from_slice(&segment[40..]);
+            expected_seq += (segment.len() - 40) as u32;
+        }
+        assert_eq!(joined, payload);
+    }
+
+    #[test]
+    fn oob_marks_the_first_byte_as_urgent() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = RecordingBackend::new();
+        let engine = engine_with(Strategy::new(StrategyKind::Oob), &backend);
+        engine.inner.process(&Packet {
+            data: original,
+            addr: vec![0u8; 64],
+        });
+        let sent = backend.sent_packets();
+        assert_eq!(sent.len(), 2);
+        let first = packet::parse_tcp(&sent[0], 20).expect("tcp");
+        assert_ne!(first.flags & packet::Tcp::URG, 0);
+        assert_eq!(&sent[0][40..], &payload[..1]);
+        assert_eq!(&sent[1][40..], &payload[1..]);
+    }
+
+    #[test]
+    fn fake_ts_split_adds_a_timestamp_option_to_the_fake() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = RecordingBackend::new();
+        let engine = engine_with(
+            Strategy {
+                kind: StrategyKind::FakeTsSplit,
+                position: 2,
+                ttl: 0,
+            },
+            &backend,
+        );
+        engine.inner.process(&Packet {
+            data: original,
+            addr: vec![0u8; 64],
+        });
+        let sent = backend.sent_packets();
+        assert_eq!(sent.len(), FAKE_REPEATS + 2);
+        let fake_tcp = packet::parse_tcp(&sent[0], 20).expect("tcp");
+        assert_eq!(fake_tcp.data_offset, 8);
+        assert_eq!(&sent[0][40..42], &[8, 10]);
+        let fake_hello = tls::parse_client_hello(&sent[0][52..]).expect("fake client hello");
+        assert_eq!(fake_hello.sni.as_deref(), Some("www.google.com"));
+        let first = packet::parse_tcp(&sent[FAKE_REPEATS], 20).expect("tcp");
+        let second = packet::parse_tcp(&sent[FAKE_REPEATS + 1], 20).expect("tcp");
+        assert_eq!(first.seq, 1000);
+        assert_eq!(second.seq, 1002);
+    }
+
+    #[test]
+    fn fake_tlsrec_sends_a_fake_then_two_tls_records() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = RecordingBackend::new();
+        let engine = engine_with(Strategy::new(StrategyKind::FakeTlsRec), &backend);
+        engine.inner.process(&Packet {
+            data: original.clone(),
+            addr: vec![0u8; 64],
+        });
+        let sent = backend.sent_packets();
+        assert_eq!(sent.len(), FAKE_REPEATS + 1);
+        let fake_hello = tls::parse_client_hello(&sent[0][40..]).expect("fake client hello");
+        assert_eq!(fake_hello.sni.as_deref(), Some("www.google.com"));
+        assert_eq!(sent[FAKE_REPEATS].len(), original.len() + 5);
+        assert_eq!(&sent[FAKE_REPEATS][40..45], &[0x16, 0x03, 0x03, 0x00, 0x01]);
+    }
+
+    #[test]
+    fn strategy_cache_round_trips() {
+        let path = std::env::temp_dir().join(format!(
+            "obscura-dpi-cache-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let entries = vec![
+            (
+                "googlevideo.com".to_string(),
+                Strategy {
+                    kind: StrategyKind::FakeBadseqSplit,
+                    position: 1,
+                    ttl: 0,
+                },
+            ),
+            (
+                "discord.com".to_string(),
+                Strategy {
+                    kind: StrategyKind::SeqOvl,
+                    position: 2,
+                    ttl: 0,
+                },
+            ),
+            (
+                "example.com".to_string(),
+                Strategy {
+                    kind: StrategyKind::Fake,
+                    position: 0,
+                    ttl: 5,
+                },
+            ),
+        ];
+        save_strategy_cache(&path, &entries).expect("save cache");
+        let mut loaded = load_strategy_cache(&path);
+        let _ = std::fs::remove_file(&path);
+        // The cache is a sorted TOML map, so compare sorted entries.
+        let mut expected = entries.clone();
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        loaded.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(loaded, expected);
+        assert!(load_strategy_cache(&path).is_empty());
+    }
+
+    #[test]
+    fn preloaded_cache_is_used_without_probing() {
+        let payload = tls::tests::real_client_hello();
+        let backend = RecordingBackend::new();
+        let mut dpi = config();
+        dpi.mode = "smart".to_string();
+        let engine = Engine::new(
+            EngineConfig::from(&dpi, Strategy::new(StrategyKind::Auto)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        let learned = Strategy {
+            kind: StrategyKind::SeqOvl,
+            position: 2,
+            ttl: 0,
+        };
+        engine.preload_host_cache(&[("youtube.com".to_string(), learned)]);
+        let packet = Packet {
+            data: ipv4_packet(&payload),
+            addr: vec![0u8; 64],
+        };
+        let strategy = engine.inner.effective_strategy(
+            &tls::parse_client_hello(&payload).expect("client hello"),
+            &packet,
+        );
+        assert_eq!(strategy, Some(learned));
     }
 
     #[test]

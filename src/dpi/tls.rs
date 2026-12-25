@@ -239,6 +239,95 @@ pub fn split_segment(packet: &[u8], position: usize) -> Option<(Vec<u8>, Vec<u8>
     Some((first?, second?))
 }
 
+/// Split a TCP segment into two segments whose payloads overlap by `overlap`
+/// bytes (zapret's `seqovl`). The second segment starts at
+/// `position - overlap` and repeats the last `overlap` bytes of the first one.
+/// A DPI reassembling the stream by sequence number sees a contradiction,
+/// while a real TCP server simply drops the duplicated bytes.
+pub fn split_segment_overlap(
+    packet: &[u8],
+    position: usize,
+    overlap: usize,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let ip_header_len = ip_header_len(packet)?;
+    let tcp = packet::parse_tcp(packet, ip_header_len)?;
+    let payload_offset = ip_header_len + (tcp.data_offset as usize) * 4;
+    if payload_offset >= packet.len() {
+        return None;
+    }
+    let payload = &packet[payload_offset..];
+    if position == 0 || position >= payload.len() || overlap == 0 || overlap > position {
+        return None;
+    }
+    let second_start = position - overlap;
+    let first = build_segment(packet, ip_header_len, &tcp, &payload[..position], tcp.seq, true);
+    let second = build_segment(
+        packet,
+        ip_header_len,
+        &tcp,
+        &payload[second_start..],
+        tcp.seq.wrapping_add(second_start as u32),
+        false,
+    );
+    Some((first?, second?))
+}
+
+/// Split a TCP segment into several segments at the given byte `positions`
+/// inside the payload (zapret's `multisplit`). Positions are clamped to the
+/// payload and de-duplicated; the last segment gets PSH.
+pub fn split_multi(packet: &[u8], positions: &[usize]) -> Option<Vec<Vec<u8>>> {
+    let ip_header_len = ip_header_len(packet)?;
+    let tcp = packet::parse_tcp(packet, ip_header_len)?;
+    let payload_offset = ip_header_len + (tcp.data_offset as usize) * 4;
+    if payload_offset >= packet.len() {
+        return None;
+    }
+    let payload = &packet[payload_offset..];
+    let mut cuts: Vec<usize> = positions
+        .iter()
+        .copied()
+        .filter(|&position| position > 0 && position < payload.len())
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    if cuts.is_empty() {
+        return None;
+    }
+    let mut segments = Vec::with_capacity(cuts.len() + 1);
+    let mut start = 0usize;
+    for (index, end) in cuts.iter().copied().chain(std::iter::once(payload.len())).enumerate() {
+        let is_last = end == payload.len();
+        let segment = build_segment(
+            packet,
+            ip_header_len,
+            &tcp,
+            &payload[start..end],
+            tcp.seq.wrapping_add(start as u32),
+            is_last,
+        )?;
+        segments.push(segment);
+        let _ = index;
+        start = end;
+    }
+    Some(segments)
+}
+
+/// Set the TCP URG flag and urgent pointer on a segment, refreshing checksums
+/// (zapret's `oob` uses a one-byte urgent segment before the ClientHello).
+pub fn set_urgent(packet: &[u8], urgent: u16) -> Option<Vec<u8>> {
+    let ip_len = ip_header_len(packet)?;
+    let tcp = packet::parse_tcp(packet, ip_len)?;
+    let tcp_len = (tcp.data_offset as usize) * 4;
+    if ip_len + tcp_len > packet.len() || tcp_len < 20 {
+        return None;
+    }
+    let mut out = packet.to_vec();
+    out[ip_len + 13] |= Tcp::URG as u8;
+    out[ip_len + 18..ip_len + 20].copy_from_slice(&urgent.to_be_bytes());
+    packet::recalc_checksums(&mut out);
+    Some(out)
+}
+
 /// Split the first TLS record of a ClientHello into two TLS records at
 /// `position` (a byte offset inside the handshake message, after the 5-byte
 /// record header). The handshake bytes themselves are not changed — only a
@@ -717,6 +806,39 @@ pub fn pad_client_hello(hello: &[u8], target_len: usize) -> Option<Vec<u8>> {
 /// still reads the ClientHello payload. The fake digest is deliberately
 /// invalid.
 pub fn add_md5_option(packet: &[u8]) -> Option<Vec<u8>> {
+    add_tcp_options(
+        packet,
+        &[
+            19, 18, // kind, length (including kind and length)
+            0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe, 0x01, 0x23, 0x45, 0x67, 0x89,
+            0xab, 0xcd, 0xef, // 16-byte fake digest
+            1, 1, // NOP padding to a 4-byte boundary
+        ],
+    )
+}
+
+/// Rebuild the TCP header with a TCP timestamp option (kind 8, length 10)
+/// carrying TSval=0 and TSecr=0, padded to a 4-byte boundary with two NOPs.
+/// A server with PAWS enabled drops the segment as stale (`ts` fooling).
+pub fn add_ts_option(packet: &[u8]) -> Option<Vec<u8>> {
+    add_tcp_options(
+        packet,
+        &[
+            8, 10, // kind, length
+            0, 0, 0, 0, // TSval = 0 (stale)
+            0, 0, 0, 0, // TSecr = 0
+            1, 1, // NOP padding to a 4-byte boundary
+        ],
+    )
+}
+
+/// Rebuild the TCP header with `options` inserted after the 20-byte base
+/// header. `options` must be a multiple of 4 bytes; existing TCP options are
+/// replaced. Refreshes IP lengths, data offset and checksums.
+fn add_tcp_options(packet: &[u8], options: &[u8]) -> Option<Vec<u8>> {
+    if options.is_empty() || options.len() % 4 != 0 || options.len() > 40 {
+        return None;
+    }
     let ip_len = ip_header_len(packet)?;
     let tcp = packet::parse_tcp(packet, ip_len)?;
     let tcp_len = (tcp.data_offset as usize) * 4;
@@ -725,17 +847,13 @@ pub fn add_md5_option(packet: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let payload = &packet[header_end..];
-    let mut out = Vec::with_capacity(ip_len + 40 + payload.len());
+    let new_tcp_len = 20 + options.len();
+    let data_offset = (new_tcp_len / 4) as u8;
+    let mut out = Vec::with_capacity(ip_len + new_tcp_len + payload.len());
     out.extend_from_slice(&packet[..ip_len]);
-    // First 20 bytes of the TCP header, then the MD5 option, then the payload.
     out.extend_from_slice(&packet[ip_len..ip_len + 20]);
-    out[ip_len + 12] = (10 << 4) | (packet[ip_len + 12] & 0x0f);
-    out.extend_from_slice(&[
-        19, 18, // kind, length (including kind and length)
-        0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
-        0xcd, 0xef, // 16-byte fake digest
-        1, 1, // NOP padding to a 4-byte boundary
-    ]);
+    out[ip_len + 12] = (data_offset << 4) | (packet[ip_len + 12] & 0x0f);
+    out.extend_from_slice(options);
     out.extend_from_slice(payload);
     match packet[0] >> 4 {
         4 => {
@@ -743,8 +861,8 @@ pub fn add_md5_option(packet: &[u8]) -> Option<Vec<u8>> {
             out[2..4].copy_from_slice(&total.to_be_bytes());
         }
         6 => {
-            // IPv6 payload length covers the 40-byte TCP header and the payload.
-            let payload_len = u16::try_from(40 + payload.len()).ok()?;
+            // IPv6 payload length covers the TCP header and the payload.
+            let payload_len = u16::try_from(new_tcp_len + payload.len()).ok()?;
             out[4..6].copy_from_slice(&payload_len.to_be_bytes());
         }
         _ => return None,
@@ -1340,5 +1458,71 @@ pub(crate) mod tests {
         assert_eq!(tcp.data_offset, 10);
         let ip = packet::parse_ipv6(&with_md5).expect("ipv6");
         assert_eq!(ip.payload_len as usize, with_md5.len() - 40);
+    }
+
+    #[test]
+    fn add_ts_option_sets_a_stale_timestamp_and_keeps_the_payload() {
+        let payload = real_client_hello();
+        let packet = ipv4_tls_packet(&payload);
+        let with_ts = add_ts_option(&packet).expect("ts");
+        assert_eq!(with_ts.len(), packet.len() + 12);
+        let tcp = packet::parse_tcp(&with_ts, 20).expect("tcp");
+        assert_eq!(tcp.data_offset, 8);
+        // Timestamp option: kind 8, length 10, TSval=0, TSecr=0, two NOPs.
+        assert_eq!(&with_ts[40..42], &[8, 10]);
+        assert!(with_ts[42..50].iter().all(|byte| *byte == 0));
+        assert_eq!(&with_ts[50..52], &[1, 1]);
+        assert_eq!(&with_ts[52..], &payload[..]);
+        assert!(ipv4_tcp_checksum_is_valid(&with_ts));
+    }
+
+    #[test]
+    fn split_segment_overlap_repeats_the_tail_of_the_first_segment() {
+        let payload = real_client_hello();
+        let packet = ipv4_tls_packet(&payload);
+        let (first, second) = split_segment_overlap(&packet, 4, 2).expect("seqovl");
+        let first_tcp = packet::parse_tcp(&first, 20).expect("first tcp");
+        let second_tcp = packet::parse_tcp(&second, 20).expect("second tcp");
+        assert_eq!(first_tcp.seq, 1000);
+        assert_eq!(second_tcp.seq, 1002);
+        assert_eq!(&first[40..], &payload[..4]);
+        assert_eq!(&second[40..], &payload[2..]);
+        // The two segments repeat payload[2..4].
+        assert_eq!(&first[42..44], &second[40..42]);
+        assert!(ipv4_tcp_checksum_is_valid(&first));
+        assert!(ipv4_tcp_checksum_is_valid(&second));
+        assert!(split_segment_overlap(&packet, 1, 2).is_none());
+        assert!(split_segment_overlap(&packet, 4, 0).is_none());
+    }
+
+    #[test]
+    fn split_multi_breaks_the_payload_at_every_cut() {
+        let payload = real_client_hello();
+        let packet = ipv4_tls_packet(&payload);
+        let segments = split_multi(&packet, &[1, 2, 4, 8, 9999]).expect("multisplit");
+        assert_eq!(segments.len(), 5);
+        let mut offset = 0usize;
+        for (index, segment) in segments.iter().enumerate() {
+            let tcp = packet::parse_tcp(segment, 20).expect("tcp");
+            let part = &segment[40..];
+            assert_eq!(tcp.seq, 1000 + offset as u32);
+            assert_eq!(part, &payload[offset..offset + part.len()]);
+            assert_eq!(tcp.has_psh(), index == segments.len() - 1);
+            assert!(ipv4_tcp_checksum_is_valid(segment));
+            offset += part.len();
+        }
+        assert_eq!(offset, payload.len());
+    }
+
+    #[test]
+    fn set_urgent_sets_the_flag_and_pointer() {
+        let payload = real_client_hello();
+        let packet = ipv4_tls_packet(&payload);
+        let urgent = set_urgent(&packet, 1).expect("urgent");
+        let tcp = packet::parse_tcp(&urgent, 20).expect("tcp");
+        assert_ne!(tcp.flags & Tcp::URG, 0);
+        assert_eq!(&urgent[38..40], &[0, 1]);
+        assert_eq!(&urgent[40..], &payload[..]);
+        assert!(ipv4_tcp_checksum_is_valid(&urgent));
     }
 }

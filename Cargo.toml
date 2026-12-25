@@ -1,6 +1,6 @@
 [package]
 name = "obscura-local"
-version = "1.5.3"
+version = "1.5.4"
 edition = "2021"
 license = "MIT"
 description = "Local encrypted DNS proxy with diagnostics, system DNS control and a desktop panel"

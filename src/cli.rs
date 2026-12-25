@@ -448,6 +448,13 @@ fn state_file(config_path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("system-dns.toml"))
 }
 
+fn dpi_cache_path(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .map(|parent| parent.join("dpi-cache.toml"))
+        .unwrap_or_else(|| PathBuf::from("dpi-cache.toml"))
+}
+
 fn system_dns(action: DnsAction, config_path: Option<&Path>) -> Result<()> {
     let (config, path) = load_config(config_path)?;
     let logger = logger_for(&path, None);
@@ -629,7 +636,8 @@ fn dpi_command(action: DpiAction, config_path: Option<&Path>) -> Result<()> {
                 config.dpi.probe_host,
                 if direct { "есть" } else { "недоступен (нужен обход)" }
             );
-            let controller = DpiController::start(&config, logger)?;
+            let controller =
+                DpiController::start_with_cache(&config, logger, Some(dpi_cache_path(&path)))?;
             let status = controller.status();
             println!("Работающая стратегия: {}", controller.strategy().describe());
             println!(
@@ -643,7 +651,8 @@ fn dpi_command(action: DpiAction, config_path: Option<&Path>) -> Result<()> {
             Ok(())
         }
         DpiAction::Run => {
-            let mut controller = DpiController::start(&config, logger)?;
+            let mut controller =
+                DpiController::start_with_cache(&config, logger, Some(dpi_cache_path(&path)))?;
             let status = controller.status();
             println!(
                 "Обход DPI запущен: {}. Состояние: {}. Остановка — Ctrl+C.",
@@ -679,7 +688,11 @@ fn serve(args: ServeArgs) -> Result<()> {
 
     // Start the DPI bypass engine alongside the DNS service when enabled.
     let _dpi_controller = if config.dpi.enabled {
-        match crate::dpi::engine::DpiController::start(&config, logger.clone()) {
+        match crate::dpi::engine::DpiController::start_with_cache(
+            &config,
+            logger.clone(),
+            Some(dpi_cache_path(&path)),
+        ) {
             Ok(controller) => {
                 let status = controller.status();
                 println!(

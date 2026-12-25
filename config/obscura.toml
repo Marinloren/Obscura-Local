@@ -1,4 +1,4 @@
-# Obscura Local 1.5.3 — пример конфигурации.
+# Obscura Local 1.5.4 — пример конфигурации.
 #
 # Файл можно положить рядом с исполняемым файлом как obscura.toml,
 # передать явно через --config PATH или запустить GUI без файла:
@@ -67,21 +67,27 @@ mode = "off"
 enabled = true
 # smart — универсальный автоподбор для каждого домена (SNI): доступные
 #         напрямую сайты не трогаются, для заблокированных проверяются
-#         fake-badseq-split, fake-badseq-disorder, tlsrec, fake-md5sig-*,
-#         fake-split, fake-disorder, fake-badsum, fake-badseq, fake-md5sig,
-#         split2, split1, disorder2, disorder1, split, disorder и fake с
-#         низким TTL (параллельно, через реальный TLS-обмен) и выбирается
-#         первая рабочая; выбор занимает около секунды, результат кэшируется
-#         по домену и его базовому домену (например, для всех
-#         rr*.googlevideo.com);
+#         fake-badseq-split, fake-badseq-disorder, tlsrec, seqovl,
+#         seqovl-disorder, multisplit, oob, fake-ts-*, fake-tlsrec,
+#         fake-md5sig-*, fake-split, fake-disorder, fake-badsum, fake-badseq,
+#         fake-md5sig, split2, split1, disorder2, disorder1, split, disorder
+#         и fake с низким TTL (параллельно, через реальный TLS-обмен) и
+#         выбирается первая рабочая; выбор занимает около секунды, результат
+#         кэшируется по домену и его базовому домену (например, для всех
+#         rr*.googlevideo.com) и сохраняется в dpi-cache.toml рядом с
+#         конфигом; если быстрый подбор не подтвердил стратегию, применяется
+#         лучшая известная (обычно fake-badseq-split:1), а фоновая проба
+#         продолжается до 5 секунд;
 # auto  — то же, что smart (автоподбор по каждому домену);
 # manual — использовать strategy как есть для всех доменов.
 mode = "smart"
 # Стратегия для manual: auto | disorder | disorder2 | disorder1 | fake |
 # fake-badsum | fake-badseq | fake-noack | fake-md5sig | fake-split |
 # fake-disorder | fake-md5sig-split | fake-md5sig-disorder |
-# fake-badseq-split | fake-badseq-disorder | tlsrec | split | split2 |
-# split1 | none (можно с параметром: disorder:64, fake:5, tlsrec:2).
+# fake-badseq-split | fake-badseq-disorder | fake-ts | fake-ts-split |
+# fake-ts-disorder | fake-tlsrec | tlsrec | seqovl | seqovl-disorder |
+# multisplit | oob | split | split2 | split1 | none (можно с параметром:
+# disorder:64, fake:5, tlsrec:2, seqovl:2).
 # ВАЖНО: содержимое ClientHello (SNI) менять нельзя — TLS 1.3 подписывает
 # весь транскрипт, и сервер с браузером перестают сходиться в Finished.
 # Устаревшие case и alias оставлены только для ручного эксперимента.
@@ -98,8 +104,14 @@ mode = "smart"
 # fake-disorder — фейковый ClientHello + обратный порядок сегментов;
 # fake-md5sig-split / fake-md5sig-disorder — то же с опцией md5sig;
 # fake-badseq-split / fake-badseq-disorder — то же со сдвинутым seq;
+# fake-ts  — фейковый ClientHello с устаревшей опцией TCP timestamp (PAWS);
+# fake-tlsrec — фейковый ClientHello + две TLS-записи настоящего;
 # tlsrec   — разбить handshake ClientHello на две TLS-записи (байты
 #            handshake не меняются, DPI теряет SNI в первой записи);
+# seqovl   — два сегмента с перекрытием в один байт (seqovl-disorder —
+#            перекрывающий сегмент отправляется первым);
+# multisplit — разрезать ClientHello на сегменты в позициях 1, 2, 4, 8, …;
+# oob      — первый байт ClientHello отдельным срочным сегментом (URG);
 # split    — разделить ClientHello на два TCP-сегмента внутри SNI;
 # split2   — разделить после двух байт TLS-записи;
 # split1   — разделить после первого байта TLS-записи.

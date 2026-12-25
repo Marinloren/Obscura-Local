@@ -9,6 +9,7 @@ use std::ffi::CString;
 use std::os::raw::{c_char, c_void};
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
@@ -62,7 +63,11 @@ struct Funcs {
 pub struct WinDivertBackend {
     lib: HMODULE,
     funcs: Funcs,
-    handle: HANDLE,
+    /// WinDivert handle as an atomic integer; zero means "closed". Stored
+    /// atomically so `close` can release the capture from the controller
+    /// thread even while background probe threads still hold an `Arc` to the
+    /// backend (dropping the last `Arc` would keep the capture attached).
+    handle: AtomicIsize,
 }
 
 // The handle is only used from the engine thread plus `shutdown`, which is
@@ -90,19 +95,40 @@ impl WinDivertBackend {
         Ok(Self {
             lib,
             funcs,
-            handle,
+            handle: AtomicIsize::new(handle as isize),
         })
+    }
+
+    /// Current handle, or `None` once `close` has run.
+    fn current_handle(&self) -> Option<HANDLE> {
+        let handle = self.handle.load(Ordering::SeqCst);
+        if handle == 0 || handle == INVALID_HANDLE {
+            None
+        } else {
+            Some(handle as HANDLE)
+        }
+    }
+
+    /// Close the WinDivert handle exactly once, releasing the capture.
+    fn close_handle(&self) {
+        let handle = self.handle.swap(0, Ordering::SeqCst);
+        if handle != 0 && handle != INVALID_HANDLE {
+            unsafe {
+                (self.funcs.close)(handle as HANDLE);
+            }
+        }
     }
 }
 
 impl Backend for WinDivertBackend {
     fn recv(&self) -> Option<Packet> {
+        let handle = self.current_handle()?;
         let mut buffer = vec![0u8; MAX_PACKET];
         let mut received: u32 = 0;
         let mut addr = vec![0u8; ADDR_SIZE];
         let ok = unsafe {
             (self.funcs.recv)(
-                self.handle,
+                handle,
                 buffer.as_mut_ptr() as *mut c_void,
                 buffer.len() as u32,
                 &mut received,
@@ -117,9 +143,12 @@ impl Backend for WinDivertBackend {
     }
 
     fn send(&self, packet: &Packet) -> Result<()> {
+        let Some(handle) = self.current_handle() else {
+            bail!("WinDivert handle is closed");
+        };
         let ok = unsafe {
             (self.funcs.send)(
-                self.handle,
+                handle,
                 packet.data.as_ptr() as *const c_void,
                 packet.data.len() as u32,
                 ptr::null_mut(),
@@ -133,16 +162,22 @@ impl Backend for WinDivertBackend {
     }
 
     fn shutdown(&self) {
-        unsafe {
-            (self.funcs.shutdown)(self.handle, SHUTDOWN_BOTH);
+        if let Some(handle) = self.current_handle() {
+            unsafe {
+                (self.funcs.shutdown)(handle, SHUTDOWN_BOTH);
+            }
         }
+    }
+
+    fn close(&self) {
+        self.close_handle();
     }
 }
 
 impl Drop for WinDivertBackend {
     fn drop(&mut self) {
+        self.close_handle();
         unsafe {
-            (self.funcs.close)(self.handle);
             FreeLibrary(self.lib);
         }
     }
