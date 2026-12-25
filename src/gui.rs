@@ -144,6 +144,7 @@ struct ObscuraApp {
     leak_report: Option<LeakReport>,
     dpi: Option<DpiController>,
     dpi_busy: bool,
+    dpi_auto_started: bool,
     dpi_ports_text: String,
     dpi_hosts_text: String,
     dpi_message: String,
@@ -154,6 +155,11 @@ impl ObscuraApp {
         let path = Config::resolve_path(config_path.as_deref());
         let config = Config::load(&path).unwrap_or_default();
         let logger = Logger::new(512);
+        // Mirror the event log to a file next to the configuration, so DPI
+        // decisions can be inspected after the fact.
+        if let Some(parent) = path.parent() {
+            logger.attach_file(parent.join("obscura.log"));
+        }
         let (pending_tx, pending_rx) = mpsc::channel();
         let dpi_ports_text = config
             .dpi
@@ -186,6 +192,7 @@ impl ObscuraApp {
             leak_report: None,
             dpi: None,
             dpi_busy: false,
+            dpi_auto_started: false,
             dpi_ports_text,
             dpi_hosts_text,
             dpi_message: String::new(),
@@ -543,13 +550,19 @@ impl ObscuraApp {
                     self.dpi_busy = false;
                     match result {
                         Ok(controller) => {
+                            let status = controller.status();
                             self.dpi_message = format!(
-                                "Движок запущен: {}",
+                                "{} — {}",
+                                if status.active {
+                                    "Обход включён"
+                                } else {
+                                    "Прямой доступ работает, обход не требуется"
+                                },
                                 controller.strategy().describe()
                             );
                             self.status = format!(
                                 "Обход DPI: {}",
-                                controller.strategy().describe()
+                                self.dpi_message
                             );
                             self.logger.info(self.status.clone());
                             self.dpi = Some(controller);
@@ -582,8 +595,8 @@ impl ObscuraApp {
         let logger = self.logger.clone();
         let tx = self.pending_tx.clone();
         self.dpi_busy = true;
-        self.dpi_message = "Подбор стратегии и запуск движка…".to_string();
-        self.status = "Подбор стратегии обхода DPI…".to_string();
+        self.dpi_message = "Проверка доступа и запуск движка…".to_string();
+        self.status = "Проверка доступа и подбор стратегии обхода DPI…".to_string();
         std::thread::spawn(move || {
             let result = DpiController::start(&config, logger).map_err(|e| e.to_string());
             let _ = tx.send(Pending::Dpi(result));
@@ -635,6 +648,13 @@ impl eframe::App for ObscuraApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_pending();
         self.refresh_service_state();
+        // Auto-start the DPI bypass once, if enabled in the configuration.
+        if !self.dpi_auto_started {
+            self.dpi_auto_started = true;
+            if self.config.dpi.enabled {
+                self.start_dpi();
+            }
+        }
 
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -1193,11 +1213,9 @@ impl ObscuraApp {
         ui.add_space(10.0);
 
         // Main action button.
-        let running = self
-            .dpi
-            .as_ref()
-            .map(|controller| controller.status().running)
-            .unwrap_or(false);
+        let dpi_status = self.dpi.as_ref().map(|controller| controller.status());
+        let running = dpi_status.as_ref().map(|status| status.running).unwrap_or(false);
+        let active = dpi_status.as_ref().map(|status| status.active).unwrap_or(false);
         let button = if running {
             egui::Button::new(
                 egui::RichText::new("Остановить обход DPI")
@@ -1235,10 +1253,12 @@ impl ObscuraApp {
         ui.add_space(6.0);
 
         // Status card.
-        let (state_text, state_color) = if running {
-            ("РАБОТАЕТ", SUCCESS)
+        let (state_text, state_color) = if running && active {
+            ("ОБХОД АКТИВЕН", SUCCESS)
+        } else if running {
+            ("ОБХОД НЕ ТРЕБУЕТСЯ (прямой доступ)", ACCENT)
         } else if self.dpi_busy {
-            ("ПОДБОР", ACCENT)
+            ("ПРОВЕРКА", ACCENT)
         } else {
             ("ВЫКЛЮЧЕН", MUTED)
         };
@@ -1252,11 +1272,16 @@ impl ObscuraApp {
             );
         });
 
-        if let Some(controller) = &self.dpi {
-            let status = controller.status();
+        if let Some(status) = &dpi_status {
             ui.add_space(6.0);
             egui::Grid::new("dpi-stats").num_columns(2).show(ui, |ui| {
+                stat_row(ui, "Режим", &self.config.dpi.mode);
                 stat_row(ui, "Стратегия", &status.strategy);
+                stat_row(
+                    ui,
+                    "Прямой доступ к хосту пробы",
+                    if status.direct_available { "есть" } else { "недоступен" },
+                );
                 stat_row(ui, "Пакетов просмотрено", &status.stats.packets_seen.to_string());
                 stat_row(ui, "ClientHello найдено", &status.stats.client_hellos.to_string());
                 stat_row(ui, "Изменено пакетов", &status.stats.packets_modified.to_string());
@@ -1291,7 +1316,7 @@ impl ObscuraApp {
                 egui::ComboBox::from_id_salt("dpi-mode")
                     .selected_text(&self.config.dpi.mode)
                     .show_ui(ui, |ui| {
-                        for mode in ["auto", "manual"] {
+                        for mode in ["smart", "auto", "manual"] {
                             ui.selectable_value(&mut self.config.dpi.mode, mode.to_string(), mode);
                         }
                     });
@@ -1332,6 +1357,13 @@ impl ObscuraApp {
                 ui.text_edit_singleline(&mut self.config.dpi.probe_host);
                 ui.end_row();
 
+                ui.label("Интервал проверки, с");
+                ui.add(
+                    egui::DragValue::new(&mut self.config.dpi.check_interval_seconds)
+                        .range(5..=3600),
+                );
+                ui.end_row();
+
                 ui.label("Блокировать QUIC (UDP 443)");
                 ui.checkbox(
                     &mut self.config.dpi.block_quic,
@@ -1344,7 +1376,8 @@ impl ObscuraApp {
         ui.colored_label(
             MUTED,
             "Хост проверки — заблокированный сайт (например, www.youtube.com): \
-             в режиме auto по нему подбирается стратегия.",
+             в режиме smart по нему решается, нужен ли обход, а в auto — какая \
+             стратегия работает. Обход действует и на IPv4, и на IPv6.",
         );
         ui.add_space(4.0);
         ui.label("Домены (SNI), по одному на строку. Пусто — все домены:");

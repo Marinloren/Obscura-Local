@@ -96,6 +96,10 @@ pub struct Stats {
 #[derive(Clone, Debug)]
 pub struct DpiStatus {
     pub running: bool,
+    /// Whether packets are being modified right now (smart mode can pause it).
+    pub active: bool,
+    /// Result of the last direct (bypass-off) probe of `probe_host`.
+    pub direct_available: bool,
     pub strategy: String,
     pub available: bool,
     pub error: Option<String>,
@@ -108,6 +112,8 @@ pub struct Engine {
     backend: Arc<dyn Backend>,
     stats: Arc<Mutex<Stats>>,
     stop: Arc<AtomicBool>,
+    /// When false the engine only counts packets and passes them through.
+    active: Arc<AtomicBool>,
 }
 
 impl Engine {
@@ -116,12 +122,14 @@ impl Engine {
         backend: Arc<dyn Backend>,
         stats: Arc<Mutex<Stats>>,
         stop: Arc<AtomicBool>,
+        active: Arc<AtomicBool>,
     ) -> Self {
         Self {
             config,
             backend,
             stats,
             stop,
+            active,
         }
     }
 
@@ -138,15 +146,42 @@ impl Engine {
     fn process(&self, packet: &Packet) {
         self.bump(|stats| stats.packets_seen += 1);
 
-        let Some(ip) = packet::parse_ipv4(&packet.data) else {
+        // In smart mode the engine can be paused: packets are only counted.
+        if !self.active.load(Ordering::SeqCst) {
+            self.pass(packet);
+            return;
+        }
+
+        let Some(version) = packet::ip_version(&packet.data) else {
             self.pass(packet);
             return;
         };
-        let header_len = (ip.ihl as usize) * 4;
+        // IPv4 and IPv6 headers carry the protocol/next-header in different
+        // places; both are supported because browsers prefer IPv6.
+        let (header_len, protocol) = match version {
+            4 => match packet::parse_ipv4(&packet.data) {
+                Some(ip) => ((ip.ihl as usize) * 4, ip.protocol),
+                None => {
+                    self.pass(packet);
+                    return;
+                }
+            },
+            6 => match packet::parse_ipv6(&packet.data) {
+                Some(ip) => (40, ip.next_header),
+                None => {
+                    self.pass(packet);
+                    return;
+                }
+            },
+            _ => {
+                self.pass(packet);
+                return;
+            }
+        };
 
         // QUIC runs over UDP 443. Blocking it makes browsers fall back to
         // TCP/TLS, which the ClientHello desynchronisation can handle.
-        if ip.protocol == 17 {
+        if protocol == 17 {
             let dst_port = packet
                 .data
                 .get(header_len + 2..header_len + 4)
@@ -155,6 +190,10 @@ impl Engine {
                 self.bump(|stats| stats.quic_blocked += 1);
                 return; // drop: do not re-inject
             }
+            self.pass(packet);
+            return;
+        }
+        if protocol != 6 {
             self.pass(packet);
             return;
         }
@@ -168,7 +207,7 @@ impl Engine {
             return;
         }
 
-        let payload_offset = packet::tcp_payload_offset(&ip, &tcp);
+        let payload_offset = header_len + (tcp.data_offset as usize) * 4;
         if payload_offset >= packet.data.len() {
             self.pass(packet);
             return;
@@ -202,14 +241,30 @@ impl Engine {
                 .min(payload.len().saturating_sub(1));
                 match tls::split_segment(&packet.data, position) {
                     Some((first, second)) => {
-                        let _ = self.backend.send(&Packet {
-                            data: first,
-                            addr: packet.addr.clone(),
-                        });
-                        let _ = self.backend.send(&Packet {
-                            data: second,
-                            addr: packet.addr.clone(),
-                        });
+                        let first_ok = self
+                            .backend
+                            .send(&Packet {
+                                data: first,
+                                addr: packet.addr.clone(),
+                            })
+                            .is_ok();
+                        if !first_ok {
+                            // The original packet was consumed: put it back so
+                            // the connection does not stall, and report it.
+                            self.bump(|stats| stats.errors += 1);
+                            self.pass(packet);
+                            return;
+                        }
+                        if self
+                            .backend
+                            .send(&Packet {
+                                data: second,
+                                addr: packet.addr.clone(),
+                            })
+                            .is_err()
+                        {
+                            self.bump(|stats| stats.errors += 1);
+                        }
                         self.bump(|stats| stats.packets_modified += 1);
                     }
                     None => {
@@ -221,10 +276,16 @@ impl Engine {
             StrategyKind::Fake => {
                 // Send the fake low-TTL packet first, then the real one.
                 if let Some(fake) = tls::fake_ttl(&packet.data, self.config.fake_ttl) {
-                    let _ = self.backend.send(&Packet {
-                        data: fake,
-                        addr: packet.addr.clone(),
-                    });
+                    if self
+                        .backend
+                        .send(&Packet {
+                            data: fake,
+                            addr: packet.addr.clone(),
+                        })
+                        .is_err()
+                    {
+                        self.bump(|stats| stats.errors += 1);
+                    }
                 }
                 self.pass(packet);
                 self.bump(|stats| stats.packets_modified += 1);
@@ -278,9 +339,12 @@ impl Backend for NullBackend {
 /// Controller that owns the engine thread.
 pub struct DpiController {
     running: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
+    direct_available: Arc<AtomicBool>,
     stats: Arc<Mutex<Stats>>,
     backend: Option<Arc<dyn Backend>>,
     handle: Option<JoinHandle<()>>,
+    monitor_handle: Option<JoinHandle<()>>,
     strategy: Strategy,
     last_error: Option<String>,
 }
@@ -288,13 +352,56 @@ pub struct DpiController {
 impl DpiController {
     /// Start the engine with the configured strategy.
     ///
-    /// In `auto` mode the controller probes the target host with each strategy
-    /// in turn and keeps the first one that completes a TLS handshake.
+    /// * `auto` / `manual` — probe strategies when configured and modify
+    ///   packets right away.
+    /// * `smart` — first check whether `probe_host` is reachable directly.
+    ///   If it is, the engine starts paused and only counts packets; if it is
+    ///   not, the bypass is enabled and a working strategy is picked. A
+    ///   monitor thread re-checks the direct path periodically and switches
+    ///   the bypass on or off automatically.
     pub fn start(config: &Config, log: Logger) -> Result<Self> {
         let dpi = &config.dpi;
-        let strategy = resolve_strategy(dpi, &log)?;
-        let backend = create_backend(dpi)?;
+        let smart = dpi.mode.eq_ignore_ascii_case("smart");
+        let active = Arc::new(AtomicBool::new(true));
+        let direct_available = Arc::new(AtomicBool::new(false));
+        let strategy;
+        // Open the backend first so missing administrator rights or the DLL
+        // are reported immediately, before any network probing.
+        let mut backend = Some(create_backend(dpi)?);
 
+        if smart {
+            let direct = probe_host(&dpi.probe_host, Duration::from_millis(dpi.probe_timeout_ms));
+            direct_available.store(direct, Ordering::SeqCst);
+            if direct {
+                log.info(format!(
+                    "DPI: {} доступен напрямую — обход не требуется (smart)",
+                    dpi.probe_host
+                ));
+                let configured = Strategy::parse(&dpi.strategy)?;
+                strategy = if matches!(configured.kind, StrategyKind::Auto | StrategyKind::None) {
+                    Strategy::new(StrategyKind::Split)
+                } else {
+                    configured
+                };
+                active.store(false, Ordering::SeqCst);
+            } else {
+                log.info(format!(
+                    "DPI: {} недоступен напрямую — включаю обход (smart)",
+                    dpi.probe_host
+                ));
+                backend = None;
+                strategy = resolve_strategy(dpi, &log)?;
+                active.store(true, Ordering::SeqCst);
+            }
+        } else {
+            backend = None;
+            strategy = resolve_strategy(dpi, &log)?;
+        }
+
+        let backend = match backend {
+            Some(backend) => backend,
+            None => create_backend(dpi)?,
+        };
         let stats = Arc::new(Mutex::new(Stats::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let mut engine = Engine::new(
@@ -302,11 +409,24 @@ impl DpiController {
             Arc::clone(&backend),
             Arc::clone(&stats),
             Arc::clone(&stop),
+            Arc::clone(&active),
         );
         let handle = std::thread::Builder::new()
             .name("dpi-engine".to_string())
             .spawn(move || engine.run())
             .context("cannot spawn the DPI engine thread")?;
+
+        let monitor_handle = if smart {
+            spawn_monitor(
+                dpi,
+                Arc::clone(&active),
+                Arc::clone(&direct_available),
+                Arc::clone(&stop),
+                log.clone(),
+            )
+        } else {
+            None
+        };
 
         log.info(format!(
             "DPI engine started: {}",
@@ -314,9 +434,12 @@ impl DpiController {
         ));
         Ok(Self {
             running: stop,
+            active,
+            direct_available,
             stats,
             backend: Some(backend),
             handle: Some(handle),
+            monitor_handle,
             strategy,
             last_error: None,
         })
@@ -331,6 +454,9 @@ impl DpiController {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+        // The monitor notices the stop flag within 500 ms; detaching avoids
+        // blocking the UI while it may still be finishing a probe.
+        self.monitor_handle = None;
     }
 
     pub fn is_running(&self) -> bool {
@@ -348,12 +474,89 @@ impl DpiController {
         let stats = self.stats.lock().map(|stats| stats.clone()).unwrap_or_default();
         DpiStatus {
             running: self.is_running(),
+            active: self.active.load(Ordering::SeqCst),
+            direct_available: self.direct_available.load(Ordering::SeqCst),
             strategy: self.strategy.describe(),
             available: backend_available(),
             error: self.last_error.clone(),
             stats,
         }
     }
+}
+
+/// Periodically re-check the path and toggle the bypass (smart mode).
+///
+/// While the bypass is active the probe goes through the engine, so traffic
+/// is not interrupted: a successful probe confirms the bypass still works.
+/// Only when that probe fails (or when the bypass is already off) is the
+/// direct path measured and the bypass switched off or on.
+fn spawn_monitor(
+    dpi: &DpiConfig,
+    active: Arc<AtomicBool>,
+    direct_available: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    log: Logger,
+) -> Option<JoinHandle<()>> {
+    let host = dpi.probe_host.clone();
+    let timeout = Duration::from_millis(dpi.probe_timeout_ms);
+    let interval_ms = dpi.check_interval_seconds.max(5) * 1000;
+    std::thread::Builder::new()
+        .name("dpi-monitor".to_string())
+        .spawn(move || loop {
+            let mut slept = 0u64;
+            while slept < interval_ms {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                slept += 500;
+            }
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+
+            if active.load(Ordering::SeqCst) {
+                // Bypass is on: the probe goes through the engine and checks
+                // that the strategy still works end-to-end.
+                if probe_host(&host, timeout) {
+                    direct_available.store(false, Ordering::SeqCst);
+                    continue;
+                }
+                // The bypass probe failed; measure the direct path briefly.
+                active.store(false, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(250));
+                let direct_now = probe_host(&host, timeout);
+                direct_available.store(direct_now, Ordering::SeqCst);
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                if direct_now {
+                    log.info(format!(
+                        "DPI: {host} снова доступен напрямую — обход выключен"
+                    ));
+                    active.store(false, Ordering::SeqCst);
+                } else {
+                    log.warn(format!(
+                        "DPI: {host} недоступен и через обход — проверьте сеть или блокировку по IP"
+                    ));
+                    active.store(true, Ordering::SeqCst);
+                }
+            } else {
+                // Bypass is off: the probe measures the direct path.
+                let direct_now = probe_host(&host, timeout);
+                direct_available.store(direct_now, Ordering::SeqCst);
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                if !direct_now {
+                    log.info(format!(
+                        "DPI: {host} недоступен напрямую — обход включён"
+                    ));
+                    active.store(true, Ordering::SeqCst);
+                }
+            }
+        })
+        .ok()
 }
 
 impl Drop for DpiController {
@@ -406,11 +609,13 @@ fn try_strategy(dpi: &DpiConfig, strategy: Strategy, log: &Logger) -> Result<boo
     let backend = create_backend(dpi)?;
     let stats = Arc::new(Mutex::new(Stats::default()));
     let stop = Arc::new(AtomicBool::new(false));
+    let active = Arc::new(AtomicBool::new(true));
     let mut engine = Engine::new(
         EngineConfig::from(dpi, strategy),
         Arc::clone(&backend),
         Arc::clone(&stats),
         Arc::clone(&stop),
+        active,
     );
     let handle = std::thread::spawn(move || engine.run());
 

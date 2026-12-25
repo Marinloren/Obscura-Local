@@ -96,8 +96,10 @@ impl Default for DnssecConfig {
 pub struct DpiConfig {
     /// Start the engine automatically when the proxy starts.
     pub enabled: bool,
-    /// `auto` probes strategies and keeps the first working one; `manual`
-    /// uses the configured strategy as-is.
+    /// `smart` checks the direct path and switches the bypass on only when
+    /// `probe_host` is unreachable directly; `auto` probes strategies and
+    /// keeps the first working one; `manual` uses the configured strategy
+    /// as-is.
     pub mode: String,
     /// Strategy: `auto`, `split`, `fake`, `none`, optionally with a parameter
     /// (`split:64`, `fake:2`).
@@ -111,9 +113,12 @@ pub struct DpiConfig {
     pub fake_ttl: u8,
     /// Default split offset inside the TLS record.
     pub split_position: usize,
-    /// Host used by the auto-probe to decide whether a strategy works.
+    /// Host used by the auto-probe to decide whether a strategy works and by
+    /// the smart monitor to decide whether the bypass is needed.
     pub probe_host: String,
     pub probe_timeout_ms: u64,
+    /// How often the smart monitor re-checks the direct path, seconds.
+    pub check_interval_seconds: u64,
     /// Drop outgoing QUIC (UDP 443) so browsers fall back to TCP, where the
     /// ClientHello desynchronisation works.
     pub block_quic: bool,
@@ -122,15 +127,16 @@ pub struct DpiConfig {
 impl Default for DpiConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            mode: "auto".to_string(),
+            enabled: true,
+            mode: "smart".to_string(),
             strategy: "auto".to_string(),
             ports: vec![443, 80],
             hosts: Vec::new(),
             fake_ttl: 1,
             split_position: 48,
-            probe_host: "www.gstatic.com".to_string(),
+            probe_host: "www.youtube.com".to_string(),
             probe_timeout_ms: 8000,
+            check_interval_seconds: 30,
             block_quic: true,
         }
     }
@@ -289,6 +295,15 @@ impl Config {
         }
         crate::validation::DnssecMode::parse(&self.dnssec.mode)?;
         crate::dpi::strategy::Strategy::parse(&self.dpi.strategy)?;
+        if !matches!(
+            self.dpi.mode.to_ascii_lowercase().as_str(),
+            "auto" | "manual" | "smart"
+        ) {
+            bail!("dpi mode must be 'smart', 'auto' or 'manual'");
+        }
+        if self.dpi.check_interval_seconds < 5 || self.dpi.check_interval_seconds > 3600 {
+            bail!("dpi check_interval_seconds must be between 5 and 3600");
+        }
         if self.dpi.ports.iter().any(|port| *port == 0) {
             bail!("dpi ports must be between 1 and 65535");
         }

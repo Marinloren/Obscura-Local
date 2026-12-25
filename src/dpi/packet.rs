@@ -1,4 +1,4 @@
-//! IPv4/TCP header parsing and checksum recalculation.
+//! IPv4/IPv6 + TCP header parsing and checksum recalculation.
 //!
 //! The DPI engine works on raw packets captured by WinDivert. Everything here
 //! is pure and unit-tested: no driver, no privileges required.
@@ -18,6 +18,21 @@ pub struct Ipv4 {
     pub src: [u8; 4],
     /// Destination address, network byte order.
     pub dst: [u8; 4],
+}
+
+/// Parsed IPv6 header fields we need to modify a packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv6 {
+    /// Payload length (header excluded).
+    pub payload_len: u16,
+    /// Next header (6 = TCP, 17 = UDP).
+    pub next_header: u8,
+    /// Hop limit (the IPv6 equivalent of TTL).
+    pub hop_limit: u8,
+    /// Source address, network byte order.
+    pub src: [u8; 16],
+    /// Destination address, network byte order.
+    pub dst: [u8; 16],
 }
 
 /// Parsed TCP header fields we need to modify a segment.
@@ -69,6 +84,32 @@ pub fn parse_ipv4(packet: &[u8]) -> Option<Ipv4> {
     })
 }
 
+/// Parse an IPv6 header. Returns `None` for non-IPv6 or truncated packets.
+pub fn parse_ipv6(packet: &[u8]) -> Option<Ipv6> {
+    if packet.len() < 40 {
+        return None;
+    }
+    if packet[0] >> 4 != 6 {
+        return None;
+    }
+    let mut src = [0u8; 16];
+    let mut dst = [0u8; 16];
+    src.copy_from_slice(&packet[8..24]);
+    dst.copy_from_slice(&packet[24..40]);
+    Some(Ipv6 {
+        payload_len: u16::from_be_bytes([packet[4], packet[5]]),
+        next_header: packet[6],
+        hop_limit: packet[7],
+        src,
+        dst,
+    })
+}
+
+/// IP version of a raw packet (4 or 6), if the packet is non-empty.
+pub fn ip_version(packet: &[u8]) -> Option<u8> {
+    packet.first().map(|byte| byte >> 4)
+}
+
 /// Parse a TCP header that starts at `offset` inside the packet.
 pub fn parse_tcp(packet: &[u8], offset: usize) -> Option<Tcp> {
     if packet.len() < offset + 20 {
@@ -101,6 +142,7 @@ pub fn parse_tcp(packet: &[u8], offset: usize) -> Option<Tcp> {
 }
 
 /// Offset of the TCP payload inside the packet.
+#[allow(dead_code)]
 pub fn tcp_payload_offset(ip: &Ipv4, tcp: &Tcp) -> usize {
     (ip.ihl as usize) * 4 + (tcp.data_offset as usize) * 4
 }
@@ -122,10 +164,19 @@ pub fn checksum(data: &[u8]) -> u16 {
     !sum as u16
 }
 
-/// Recalculate the IPv4 and TCP checksums of a modified packet in place.
+/// Recalculate the IP and TCP checksums of a modified packet in place.
 ///
-/// The packet must start with a valid IPv4 header followed by a TCP segment.
+/// Supports IPv4 (header + TCP checksum) and IPv6 (TCP checksum over the
+/// IPv6 pseudo header). Packets of any other version are left untouched.
 pub fn recalc_checksums(packet: &mut [u8]) {
+    match ip_version(packet) {
+        Some(4) => recalc_ipv4(packet),
+        Some(6) => recalc_ipv6(packet),
+        _ => {}
+    }
+}
+
+fn recalc_ipv4(packet: &mut [u8]) {
     let ip = match parse_ipv4(packet) {
         Some(ip) => ip,
         None => return,
@@ -158,6 +209,34 @@ pub fn recalc_checksums(packet: &mut [u8]) {
     pseudo.push(0);
     pseudo.push(ip.protocol);
     pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
+    pseudo.extend_from_slice(&packet[tcp_offset..]);
+
+    let tcp_checksum = checksum(&pseudo);
+    packet[field..field + 2].copy_from_slice(&tcp_checksum.to_be_bytes());
+}
+
+fn recalc_ipv6(packet: &mut [u8]) {
+    let ip = match parse_ipv6(packet) {
+        Some(ip) => ip,
+        None => return,
+    };
+    // IPv6 has no header checksum; only the TCP checksum is updated.
+    if ip.next_header != 6 {
+        return;
+    }
+    let tcp_offset = 40;
+    if packet.len() < tcp_offset + 20 {
+        return;
+    }
+    let field = tcp_offset + 16;
+    packet[field] = 0;
+    packet[field + 1] = 0;
+    let tcp_len = packet.len() - tcp_offset;
+    let mut pseudo = Vec::with_capacity(40 + tcp_len);
+    pseudo.extend_from_slice(&ip.src);
+    pseudo.extend_from_slice(&ip.dst);
+    pseudo.extend_from_slice(&(tcp_len as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, ip.next_header]);
     pseudo.extend_from_slice(&packet[tcp_offset..]);
 
     let tcp_checksum = checksum(&pseudo);
@@ -272,5 +351,62 @@ mod tests {
     fn payload_len_matches() {
         let packet = build_packet(b"abcdef");
         assert_eq!(ip_payload_len(&packet), Some(20 + 6));
+    }
+
+    /// Build a minimal IPv6+TCP packet with a payload.
+    fn build_ipv6_packet(payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0u8; 60 + payload.len()];
+        packet[0] = 0x60; // version 6
+        packet[4..6].copy_from_slice(&((20 + payload.len()) as u16).to_be_bytes());
+        packet[6] = 6; // next header TCP
+        packet[7] = 64; // hop limit
+        // src = 2001:db8::1, dst = 2001:db8::2
+        packet[8] = 0x20;
+        packet[9] = 0x01;
+        packet[10] = 0x0d;
+        packet[11] = 0xb8;
+        packet[23] = 1;
+        packet[24] = 0x20;
+        packet[25] = 0x01;
+        packet[26] = 0x0d;
+        packet[27] = 0xb8;
+        packet[39] = 2;
+        // TCP header.
+        packet[40..42].copy_from_slice(&443u16.to_be_bytes());
+        packet[42..44].copy_from_slice(&52000u16.to_be_bytes());
+        packet[44..48].copy_from_slice(&1000u32.to_be_bytes());
+        packet[52] = 0x50;
+        packet[53] = (Tcp::PSH | Tcp::ACK) as u8;
+        packet[60..].copy_from_slice(payload);
+        packet
+    }
+
+    #[test]
+    fn parses_ipv6_header() {
+        let packet = build_ipv6_packet(b"hello");
+        let ip = parse_ipv6(&packet).expect("ipv6");
+        assert_eq!(ip.payload_len, 25);
+        assert_eq!(ip.next_header, 6);
+        assert_eq!(ip.hop_limit, 64);
+        assert_eq!(ip.src[0..2], [0x20, 0x01]);
+        assert_eq!(ip.dst[15], 2);
+        assert_eq!(ip_version(&packet), Some(6));
+        assert!(parse_ipv4(&packet).is_none());
+    }
+
+    #[test]
+    fn recalc_fixes_ipv6_tcp_checksum() {
+        let mut packet = build_ipv6_packet(b"hello world");
+        packet[56] ^= 0xff; // corrupt TCP checksum
+        recalc_checksums(&mut packet);
+
+        let ip = parse_ipv6(&packet).expect("ipv6");
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&ip.src);
+        pseudo.extend_from_slice(&ip.dst);
+        pseudo.extend_from_slice(&((packet.len() - 40) as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 6]);
+        pseudo.extend_from_slice(&packet[40..]);
+        assert_eq!(checksum(&pseudo), 0);
     }
 }

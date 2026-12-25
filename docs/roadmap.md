@@ -52,6 +52,22 @@
 - New counters: `client_hellos` and `quic_blocked` shown in the GUI.
 - `probe_host` accepts full URLs; GUI hint to use a blocked site for auto.
 
+## 1.3.0 — IPv6 support and smart auto mode (released)
+- IPv6 support in the DPI core: IPv6 header parsing, TCP checksum over the
+  IPv6 pseudo header, splitting and fake TTL (hop limit) for IPv6 packets;
+  QUIC blocking works for IPv6 too. Previously IPv6 traffic was passed
+  untouched, which broke the bypass for browsers preferring IPv6.
+- `mode = "smart"` (new default): the engine probes `probe_host` directly and
+  enables the bypass only when the host is blocked; a background monitor
+  re-checks the path every `check_interval_seconds` and switches the bypass
+  off when direct access returns (and warns when the bypass probe fails).
+- `enabled = true` by default: the GUI auto-starts the DPI engine on launch;
+  `probe_host` defaults to `www.youtube.com`; GUI mirrors the event log to
+  `obscura.log` next to the configuration.
+- Send-error handling: if a modified segment cannot be sent, the original
+  packet is re-injected and the error is counted instead of stalling.
+- CLI `dpi status`/`dpi test` show the smart state and direct availability.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.

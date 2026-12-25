@@ -4,7 +4,7 @@
 //! The parser is deliberately defensive: every index is bounds-checked and a
 //! truncated or non-TLS payload yields `None` instead of panicking.
 
-use crate::dpi::packet::{self, Ipv4, Tcp};
+use crate::dpi::packet::{self, Tcp};
 
 /// TLS content type for a handshake record.
 const CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
@@ -201,13 +201,13 @@ pub fn split_position(ch: &ClientHello) -> Option<usize> {
 /// Split a TCP segment carrying a TLS record into two segments at `position`
 /// (a byte offset inside the TCP payload).
 ///
-/// Both segments keep the original sequence/acknowledgement numbers and get
-/// fresh checksums. Returns `None` when the packet cannot be split.
+/// Supports both IPv4 and IPv6. Both segments keep the original
+/// sequence/acknowledgement numbers and get fresh checksums. Returns `None`
+/// when the packet cannot be split.
 pub fn split_segment(packet: &[u8], position: usize) -> Option<(Vec<u8>, Vec<u8>)> {
-    let ip = packet::parse_ipv4(packet)?;
-    let ip_header_len = (ip.ihl as usize) * 4;
+    let ip_header_len = ip_header_len(packet)?;
     let tcp = packet::parse_tcp(packet, ip_header_len)?;
-    let payload_offset = packet::tcp_payload_offset(&ip, &tcp);
+    let payload_offset = ip_header_len + (tcp.data_offset as usize) * 4;
     if payload_offset >= packet.len() {
         return None;
     }
@@ -216,10 +216,10 @@ pub fn split_segment(packet: &[u8], position: usize) -> Option<(Vec<u8>, Vec<u8>
         return None;
     }
 
-    let first = build_segment(packet, &ip, &tcp, &payload[..position], tcp.seq, true);
+    let first = build_segment(packet, ip_header_len, &tcp, &payload[..position], tcp.seq, true);
     let second = build_segment(
         packet,
-        &ip,
+        ip_header_len,
         &tcp,
         &payload[position..],
         tcp.seq.wrapping_add(position as u32),
@@ -228,27 +228,48 @@ pub fn split_segment(packet: &[u8], position: usize) -> Option<(Vec<u8>, Vec<u8>
     Some((first?, second?))
 }
 
+/// Length of the IP header (IPv4 IHL or the fixed 40-byte IPv6 header).
+fn ip_header_len(packet: &[u8]) -> Option<usize> {
+    match packet::ip_version(packet)? {
+        4 => Some((packet::parse_ipv4(packet)?.ihl as usize) * 4),
+        6 => {
+            packet::parse_ipv6(packet)?;
+            Some(40)
+        }
+        _ => None,
+    }
+}
+
 /// Build one TCP segment reusing the headers of `original`.
 fn build_segment(
     original: &[u8],
-    ip: &Ipv4,
+    ip_header_len: usize,
     tcp: &Tcp,
     payload: &[u8],
     seq: u32,
     psh: bool,
 ) -> Option<Vec<u8>> {
-    let ip_header_len = (ip.ihl as usize) * 4;
     let tcp_header_len = (tcp.data_offset as usize) * 4;
     let mut out = Vec::with_capacity(ip_header_len + tcp_header_len + payload.len());
     out.extend_from_slice(&original[..ip_header_len]);
     out.extend_from_slice(&original[ip_header_len..ip_header_len + tcp_header_len]);
     out.extend_from_slice(payload);
 
-    // IP total length.
-    let total = (ip_header_len + tcp_header_len + payload.len()) as u16;
-    out[2..4].copy_from_slice(&total.to_be_bytes());
-    out[10] = 0;
-    out[11] = 0;
+    // IP length field: IPv4 total length (header + segment) or IPv6 payload
+    // length (segment only, the 40-byte header is excluded).
+    let segment_len = tcp_header_len + payload.len();
+    match packet::ip_version(original)? {
+        4 => {
+            let total = (ip_header_len + segment_len) as u16;
+            out[2..4].copy_from_slice(&total.to_be_bytes());
+            out[10] = 0;
+            out[11] = 0;
+        }
+        6 => {
+            out[4..6].copy_from_slice(&(segment_len as u16).to_be_bytes());
+        }
+        _ => return None,
+    }
 
     // TCP sequence number and PSH flag.
     out[ip_header_len + 4..ip_header_len + 8].copy_from_slice(&seq.to_be_bytes());
@@ -264,15 +285,24 @@ fn build_segment(
     Some(out)
 }
 
-/// Return a copy of the packet with a low TTL, used by the fake-packet
-/// strategy: the packet is dropped by the first router, which desynchronises
-/// the DPI state machine.
+/// Return a copy of the packet with a low TTL (IPv4) or hop limit (IPv6),
+/// used by the fake-packet strategy: the packet is dropped by the first
+/// router, which desynchronises the DPI state machine.
 pub fn fake_ttl(packet: &[u8], ttl: u8) -> Option<Vec<u8>> {
-    packet::parse_ipv4(packet)?;
     let mut out = packet.to_vec();
-    out[8] = ttl;
-    out[10] = 0;
-    out[11] = 0;
+    match packet::ip_version(packet)? {
+        4 => {
+            packet::parse_ipv4(packet)?;
+            out[8] = ttl;
+            out[10] = 0;
+            out[11] = 0;
+        }
+        6 => {
+            packet::parse_ipv6(packet)?;
+            out[7] = ttl;
+        }
+        _ => return None,
+    }
     packet::recalc_checksums(&mut out);
     Some(out)
 }
@@ -451,5 +481,72 @@ mod tests {
         assert_eq!(fake[8], 1);
         // A valid IPv4 header checksum folded into the header yields zero.
         assert_eq!(packet::checksum(&fake[..20]), 0);
+    }
+
+    /// Build an IPv6+TCP packet around a ClientHello for `sni`.
+    fn ipv6_tls_packet(sni: &str) -> (Vec<u8>, Vec<u8>) {
+        let tls = client_hello_payload(Some(sni));
+        let mut packet = vec![0u8; 60 + tls.len()];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&((20 + tls.len()) as u16).to_be_bytes());
+        packet[6] = 6; // TCP
+        packet[7] = 64; // hop limit
+        packet[8] = 0x20;
+        packet[9] = 0x01;
+        packet[10] = 0x0d;
+        packet[11] = 0xb8;
+        packet[39] = 1; // dst 2001:db8::1
+        packet[40..42].copy_from_slice(&52000u16.to_be_bytes());
+        packet[42..44].copy_from_slice(&443u16.to_be_bytes());
+        packet[44..48].copy_from_slice(&1000u32.to_be_bytes());
+        packet[52] = 0x50;
+        packet[53] = (Tcp::PSH | Tcp::ACK) as u8;
+        packet[60..].copy_from_slice(&tls);
+        (packet, tls)
+    }
+
+    #[test]
+    fn splits_ipv6_tcp_segment_inside_sni() {
+        let (packet, tls) = ipv6_tls_packet("www.youtube.com");
+        let ch = parse_client_hello(&tls).expect("ch");
+        let position = split_position(&ch).expect("pos");
+        let (first, second) = split_segment(&packet, position).expect("split");
+
+        // IPv6 payload length excludes the 40-byte header.
+        assert_eq!(
+            u16::from_be_bytes([first[4], first[5]]) as usize,
+            first.len() - 40
+        );
+        assert_eq!(
+            u16::from_be_bytes([second[4], second[5]]) as usize,
+            second.len() - 40
+        );
+
+        let tcp = packet::parse_tcp(&second, 40).expect("tcp");
+        assert_eq!(tcp.seq, 1000 + position as u32);
+        assert_eq!(tcp.flags, Tcp::ACK);
+
+        let name = b"www.youtube.com";
+        assert!(!first[60..].windows(name.len()).any(|w| w == name));
+        assert!(!second[60..].windows(name.len()).any(|w| w == name));
+
+        // TCP checksum must be valid for the IPv6 pseudo header.
+        let ip = packet::parse_ipv6(&first).expect("ipv6");
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&ip.src);
+        pseudo.extend_from_slice(&ip.dst);
+        pseudo.extend_from_slice(&((first.len() - 40) as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 6]);
+        pseudo.extend_from_slice(&first[40..]);
+        assert_eq!(packet::checksum(&pseudo), 0);
+    }
+
+    #[test]
+    fn fake_ttl_lowers_ipv6_hop_limit() {
+        let (packet, _) = ipv6_tls_packet("example.com");
+        let fake = fake_ttl(&packet, 1).expect("fake");
+        assert_eq!(fake[7], 1);
+        let ip = packet::parse_ipv6(&fake).expect("ipv6");
+        assert_eq!(ip.hop_limit, 1);
     }
 }

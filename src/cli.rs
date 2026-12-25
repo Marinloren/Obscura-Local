@@ -594,6 +594,10 @@ fn dpi_command(action: DpiAction, config_path: Option<&Path>) -> Result<()> {
             );
             println!("Хост пробы:  {}", config.dpi.probe_host);
             println!(
+                "Проверка:    каждые {} с",
+                config.dpi.check_interval_seconds
+            );
+            println!(
                 "WinDivert:   {}",
                 if backend_available() {
                     "доступен"
@@ -616,15 +620,39 @@ fn dpi_command(action: DpiAction, config_path: Option<&Path>) -> Result<()> {
             Ok(())
         }
         DpiAction::Test => {
+            let direct = crate::dpi::engine::probe_host(
+                &config.dpi.probe_host,
+                std::time::Duration::from_millis(config.dpi.probe_timeout_ms),
+            );
+            println!(
+                "Прямой доступ к {}: {}",
+                config.dpi.probe_host,
+                if direct { "есть" } else { "недоступен (нужен обход)" }
+            );
             let controller = DpiController::start(&config, logger)?;
+            let status = controller.status();
             println!("Работающая стратегия: {}", controller.strategy().describe());
+            println!(
+                "Состояние: {}",
+                if status.active {
+                    "обход включён"
+                } else {
+                    "обход не требуется (прямой доступ работает)"
+                }
+            );
             Ok(())
         }
         DpiAction::Run => {
             let mut controller = DpiController::start(&config, logger)?;
+            let status = controller.status();
             println!(
-                "Обход DPI запущен: {}. Остановка — Ctrl+C.",
-                controller.strategy().describe()
+                "Обход DPI запущен: {}. Состояние: {}. Остановка — Ctrl+C.",
+                controller.strategy().describe(),
+                if status.active {
+                    "обход включён"
+                } else {
+                    "обход не требуется"
+                }
             );
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -648,6 +676,32 @@ fn serve(args: ServeArgs) -> Result<()> {
     }
     let logger = logger_for(&path, args.log_file.as_deref());
     let bind: SocketAddr = config.socket_addr()?;
+
+    // Start the DPI bypass engine alongside the DNS service when enabled.
+    let _dpi_controller = if config.dpi.enabled {
+        match crate::dpi::engine::DpiController::start(&config, logger.clone()) {
+            Ok(controller) => {
+                let status = controller.status();
+                println!(
+                    "Обход DPI: {} ({})",
+                    if status.active {
+                        "активен"
+                    } else {
+                        "не требуется"
+                    },
+                    status.strategy
+                );
+                Some(controller)
+            }
+            Err(error) => {
+                logger.warn(format!("DPI engine not started: {error}"));
+                println!("Обход DPI не запущен: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let manager = Arc::new(SystemDns::new(state_file(&path), logger.clone()));
     if config.is_loopback()? && !args.system_dns {

@@ -118,12 +118,15 @@ Obscura Local $Version — Windows x64
 Обход DPI (локальная десинхронизация TLS, не VPN):
 
   obscura-local.exe dpi status     # состояние и настройки
-  obscura-local.exe dpi test       # подобрать работающую стратегию
+  obscura-local.exe dpi test       # проверить доступ и подобрать стратегию
   obscura-local.exe dpi run        # запустить движок (Ctrl+C — остановка)
 
-Работает только на Windows от администратора; WinDivert.dll и
-WinDivert64.sys должны лежать рядом с obscura-local.exe (уже в архиве).
-Подробности — раздел «Обход DPI» в README.md.
+По умолчанию включён умный режим (mode = "smart") и автозапуск: панель сама
+проверяет хост пробы (probe_host = "www.youtube.com") и включает обход только
+когда сайт заблокирован. Работает на Windows от администратора (запускайте
+obscura-local.exe от имени администратора); WinDivert.dll и WinDivert64.sys
+должны лежать рядом с obscura-local.exe (уже в архиве). Поддерживаются IPv4 и
+IPv6. Подробности — раздел «Обход DPI» в README.md.
 
 Порт 53 требует запуска от администратора. Для системного DNS используйте
 --system-dns (тоже от администратора); исходные настройки сохраняются в
