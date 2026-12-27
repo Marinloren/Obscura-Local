@@ -247,6 +247,34 @@
   that closing the window hides the app to the tray (the bypass keeps
   running) and that the browser should be restarted after toggling.
 
+## 1.5.5 — video fallback fix, certificate-tolerant probe, probe diagnostics
+- Feedback on 1.5.4: auto-detection and traffic splitting still did not load
+  YouTube video. The log showed `rr*.googlevideo.com` resolving to a single
+  address, none of the 31 candidate strategies confirmed (neither in the
+  750 ms fast budget nor in the 5 s background), and the fallback that was
+  applied being a plain `fake` with TTL=6 — a strategy learned earlier for the
+  image host `yt3.ggpht.com`. A plain fake passes the real ClientHello through
+  untouched, so the video flow was blocked exactly as without the bypass:
+  splitting was never actually applied to video.
+- `fallback_strategy` now reuses `preferred` only when it is a strategy that
+  desynchronises the real ClientHello (split/disorder/reframe/overlap/urgent/
+  multi-split). Plain fakes and `case`/`alias` are never a fallback; the
+  default is `fake-badseq-split:1`. The same `is_reusable_fallback` gate
+  guards the `preferred` slot, so a weak strategy confirmed for one host is
+  neither tried first nor reused for another.
+- The probe no longer requires the server certificate name to match the host:
+  the verifier accepts any chain but still verifies the TLS 1.2/1.3 handshake
+  signatures. Google GGC nodes behind `rr*---sn-*.googlevideo.com` do not
+  always present a certificate matching the exact host name, and the strict
+  name check rejected strategies that in fact got the ClientHello through (a
+  false negative). Signature verification is kept, so a broken transcript
+  still fails the probe.
+- `probe_addrs` now returns a `ProbeOutcome` (HandshakeComplete /
+  ServerResponded / NoResponse / TcpFailed) and the "no strategy confirmed"
+  warning reports the direct-test reason (address unreachable / server did not
+  answer the ClientHello / handshake not completed), so the log tells apart an
+  IP-level block, an SNI block and a handshake failure.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.

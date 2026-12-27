@@ -146,7 +146,9 @@ struct EngineInner {
     /// so a late background success can replay it with the confirmed strategy
     /// and rescue the connection the browser is still waiting for.
     last_held: Mutex<HashMap<String, Packet>>,
-    /// Last strategy that worked in per-host mode; tried first for new hosts.
+    /// Last strong strategy (one that desynchronises the real ClientHello)
+    /// that worked in per-host mode; tried first for new hosts and reused as
+    /// the fallback. Plain fakes are never stored here.
     preferred: Mutex<Option<Strategy>>,
     /// Shared stop flag: background probes check it so a stopped engine does
     /// not send anything or log late results.
@@ -377,8 +379,15 @@ impl EngineInner {
                 }
                 let strategy = detection.strategy;
                 if detection.confirmed && strategy.kind != StrategyKind::None {
-                    if let Ok(mut preferred) = inner.preferred.lock() {
-                        *preferred = Some(strategy);
+                    // Only a strategy that desynchronises the real packet is
+                    // worth propagating to other hosts. A plain fake confirmed
+                    // for one host (for example an image CDN) must not be tried
+                    // first — or reused as a fallback — for a blocked video
+                    // host, where it would leave the real ClientHello intact.
+                    if is_reusable_fallback(strategy.kind) {
+                        if let Ok(mut preferred) = inner.preferred.lock() {
+                            *preferred = Some(strategy);
+                        }
                     }
                     inner.remember(&key, strategy);
                 }
@@ -410,8 +419,10 @@ impl EngineInner {
                                 "DPI: {sni} — выбрана стратегия: {} (фоновая проба)",
                                 strategy.describe()
                             ));
-                            if let Ok(mut preferred) = inner.preferred.lock() {
-                                *preferred = Some(strategy);
+                            if is_reusable_fallback(strategy.kind) {
+                                if let Ok(mut preferred) = inner.preferred.lock() {
+                                    *preferred = Some(strategy);
+                                }
                             }
                             inner.remember(&key, strategy);
                             if let Ok(mut cache) = inner.host_cache.lock() {
@@ -1540,7 +1551,8 @@ fn detect_host_strategy(sni: &str, inner: &EngineInner) -> Detection {
         };
     }
     let direct = Strategy::new(StrategyKind::None);
-    if probe::probe_addrs(sni, &addrs, direct, DIRECT_TIMEOUT, ports) {
+    let direct_outcome = probe::probe_addrs(sni, &addrs, direct, DIRECT_TIMEOUT, ports);
+    if direct_outcome.is_success() {
         inner.logger.info(format!("DPI: {sni} — прямой доступ, без обхода"));
         return Detection {
             strategy: direct,
@@ -1570,7 +1582,8 @@ fn detect_host_strategy(sni: &str, inner: &EngineInner) -> Detection {
         let _ = std::thread::Builder::new()
             .name("dpi-probe-candidate".to_string())
             .spawn(move || {
-                if probe::probe_addrs(&host, &addrs, strategy, PROBE_TIMEOUT, &ports) {
+                if probe::probe_addrs(&host, &addrs, strategy, PROBE_TIMEOUT, &ports).is_success()
+                {
                     let _ = sender.send(strategy);
                 }
             });
@@ -1592,9 +1605,10 @@ fn detect_host_strategy(sni: &str, inner: &EngineInner) -> Detection {
             // Every candidate failed quickly: nothing to wait for.
             let fallback = fallback_strategy(inner);
             inner.logger.warn(format!(
-                "DPI: {sni} — ни одна из {} стратегий не прошла проверку (адресов: {}), применяю {}",
+                "DPI: {sni} — ни одна из {} стратегий не прошла проверку (адресов: {}, прямой тест: {}), применяю {}",
                 candidate_count,
                 addrs.len(),
+                direct_outcome.describe(),
                 fallback.describe()
             ));
             Detection {
@@ -1606,10 +1620,11 @@ fn detect_host_strategy(sni: &str, inner: &EngineInner) -> Detection {
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             let fallback = fallback_strategy(inner);
             inner.logger.warn(format!(
-                "DPI: {sni} — за {} мс ни одна из {} стратегий не подтверждена (адресов: {}), применяю {} (проба продолжается в фоне)",
+                "DPI: {sni} — за {} мс ни одна из {} стратегий не подтверждена (адресов: {}, прямой тест: {}), применяю {} (проба продолжается в фоне)",
                 FAST_BUDGET.as_millis(),
                 candidate_count,
                 addrs.len(),
+                direct_outcome.describe(),
                 fallback.describe()
             ));
             Detection {
@@ -1621,20 +1636,55 @@ fn detect_host_strategy(sni: &str, inner: &EngineInner) -> Detection {
     }
 }
 
-/// Strategy used when no probe passed: the one that already worked for a
-/// previous host, otherwise zapret's best YouTube/googlevideo combination
-/// (`fake,split2` with badseq fooling) instead of a plain disorder.
+/// Strategy used when no probe passed. It must actually desynchronise the
+/// real ClientHello: a plain fake (or anything that passes the original
+/// packet through untouched) leaves the real SNI visible to the DPI, so the
+/// flow is blocked exactly as before. Reuse the strategy that worked for a
+/// previous host only when it modifies the real packet; otherwise fall back
+/// to zapret's best YouTube/googlevideo combination (`fake,split2` with
+/// badseq fooling). This stops a weak strategy learned for one host (for
+/// example a TTL fake for an image CDN) from being applied to a blocked
+/// video host.
 fn fallback_strategy(inner: &EngineInner) -> Strategy {
-    inner
-        .preferred
-        .lock()
-        .ok()
-        .and_then(|preferred| *preferred)
-        .unwrap_or(Strategy {
-            kind: StrategyKind::FakeBadseqSplit,
-            position: 1,
-            ttl: 0,
-        })
+    let default = Strategy {
+        kind: StrategyKind::FakeBadseqSplit,
+        position: 1,
+        ttl: 0,
+    };
+    match inner.preferred.lock().ok().and_then(|preferred| *preferred) {
+        Some(strategy) if is_reusable_fallback(strategy.kind) => strategy,
+        _ => default,
+    }
+}
+
+/// True when a strategy is worth reusing as a fallback: it must desynchronise
+/// the real ClientHello (split, disorder, reframe, overlap, urgent,
+/// multi-split) rather than only inject a decoy and pass the original through
+/// untouched, which leaves the real SNI visible to the DPI. `Case` and `Alias`
+/// do change the real bytes but rewrite the handshake transcript and break
+/// TLS 1.3, so they are never a valid fallback either.
+fn is_reusable_fallback(kind: StrategyKind) -> bool {
+    matches!(
+        kind,
+        StrategyKind::Split
+            | StrategyKind::Split1
+            | StrategyKind::Disorder
+            | StrategyKind::Disorder1
+            | StrategyKind::FakeSplit
+            | StrategyKind::FakeDisorder
+            | StrategyKind::FakeMd5SigSplit
+            | StrategyKind::FakeMd5SigDisorder
+            | StrategyKind::FakeBadseqSplit
+            | StrategyKind::FakeBadseqDisorder
+            | StrategyKind::FakeTsSplit
+            | StrategyKind::FakeTsDisorder
+            | StrategyKind::FakeTlsRec
+            | StrategyKind::TlsRec
+            | StrategyKind::SeqOvl
+            | StrategyKind::SeqOvlDisorder
+            | StrategyKind::MultiSplit
+            | StrategyKind::Oob
+    )
 }
 
 /// Try each strategy from [`Strategy::auto_order`] until one works.
@@ -2736,6 +2786,89 @@ mod tests {
             &packet,
         );
         assert_eq!(strategy, Some(learned));
+    }
+
+    #[test]
+    fn fallback_ignores_a_weak_preferred_strategy() {
+        let backend = RecordingBackend::new();
+        let mut dpi = config();
+        dpi.mode = "smart".to_string();
+        let engine = Engine::new(
+            EngineConfig::from(&dpi, Strategy::new(StrategyKind::Auto)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        // A plain TTL fake learned for an unrelated host (an image CDN) must
+        // not become the fallback: it passes the real ClientHello through
+        // untouched, so a blocked video host would stay blocked.
+        let weak = Strategy {
+            kind: StrategyKind::Fake,
+            position: 0,
+            ttl: 6,
+        };
+        *engine.inner.preferred.lock().unwrap() = Some(weak);
+        let fallback = fallback_strategy(&engine.inner);
+        assert_eq!(fallback.kind, StrategyKind::FakeBadseqSplit);
+        assert_eq!(fallback.position, 1);
+
+        // A strategy that splits the real packet is reusable across hosts.
+        let strong = Strategy {
+            kind: StrategyKind::FakeBadseqSplit,
+            position: 2,
+            ttl: 0,
+        };
+        *engine.inner.preferred.lock().unwrap() = Some(strong);
+        assert_eq!(fallback_strategy(&engine.inner), strong);
+    }
+
+    #[test]
+    fn reusable_fallback_covers_splits_and_excludes_fakes_and_rewrites() {
+        for kind in [
+            StrategyKind::Split,
+            StrategyKind::Split1,
+            StrategyKind::Disorder,
+            StrategyKind::Disorder1,
+            StrategyKind::FakeSplit,
+            StrategyKind::FakeDisorder,
+            StrategyKind::FakeBadseqSplit,
+            StrategyKind::FakeBadseqDisorder,
+            StrategyKind::FakeMd5SigSplit,
+            StrategyKind::FakeMd5SigDisorder,
+            StrategyKind::FakeTsSplit,
+            StrategyKind::FakeTsDisorder,
+            StrategyKind::FakeTlsRec,
+            StrategyKind::TlsRec,
+            StrategyKind::SeqOvl,
+            StrategyKind::SeqOvlDisorder,
+            StrategyKind::MultiSplit,
+            StrategyKind::Oob,
+        ] {
+            assert!(
+                is_reusable_fallback(kind),
+                "{kind:?} must be a reusable fallback"
+            );
+        }
+        for kind in [
+            StrategyKind::Fake,
+            StrategyKind::FakeBadseq,
+            StrategyKind::FakeBadsum,
+            StrategyKind::FakeMd5Sig,
+            StrategyKind::FakeTs,
+            StrategyKind::FakeDataNoAck,
+            StrategyKind::Case,
+            StrategyKind::Alias,
+            StrategyKind::None,
+            StrategyKind::Auto,
+        ] {
+            assert!(
+                !is_reusable_fallback(kind),
+                "{kind:?} must not be a reusable fallback"
+            );
+        }
     }
 
     #[test]

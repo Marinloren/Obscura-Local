@@ -15,12 +15,49 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use socket2::{Domain, Protocol, Socket, Type};
 use webpki_roots::TLS_SERVER_ROOTS;
 
 use crate::dpi::strategy::Strategy;
+
+/// Outcome of a single probe attempt, used for diagnostics: it tells apart a
+/// blocked address (no server reply at all) from a host whose server answered
+/// but whose handshake did not finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// The TLS handshake completed and the server signature verified.
+    HandshakeComplete,
+    /// The server sent TLS records, but the handshake did not finish (alert,
+    /// broken transcript, or a timeout mid-handshake).
+    ServerResponded,
+    /// The TCP connection was established and the ClientHello was sent, but
+    /// the server never answered — the classic signature of an SNI block.
+    NoResponse,
+    /// The TCP connection to the address could not be established.
+    TcpFailed,
+}
+
+impl ProbeOutcome {
+    /// Only a completed handshake proves the strategy both bypassed the DPI
+    /// and left a usable transcript behind.
+    pub fn is_success(self) -> bool {
+        self == ProbeOutcome::HandshakeComplete
+    }
+
+    /// Short human-readable reason for the log.
+    pub fn describe(self) -> &'static str {
+        match self {
+            ProbeOutcome::HandshakeComplete => "рукопожатие завершено",
+            ProbeOutcome::ServerResponded => "сервер ответил, но рукопожатие не завершено",
+            ProbeOutcome::NoResponse => "сервер не ответил на ClientHello (блокировка по SNI)",
+            ProbeOutcome::TcpFailed => "адрес недоступен (TCP)",
+        }
+    }
+}
 
 /// Local ports of in-flight probes mapped to the strategy the engine must
 /// apply to their ClientHello. A [`crate::dpi::strategy::StrategyKind::None`]
@@ -77,10 +114,57 @@ fn connect_probe(
     Some((stream, guard))
 }
 
-/// Build a rustls config that verifies certificates against the original
-/// host name using the bundled Mozilla root store. The config is built once
-/// and shared by all probes: the per-host detector starts dozens of probes in
-/// parallel, and rebuilding the root store for each one would add latency.
+/// Accepts any server certificate chain but still verifies the handshake
+/// signatures. The probe only needs to prove that the ClientHello reached a
+/// real server that completed the handshake — whether the certificate name
+/// matches the exact host is irrelevant to DPI-bypass testing. Google GGC
+/// nodes behind `rr*---sn-*.googlevideo.com` do not always present a
+/// certificate whose name matches the exact host, and a strict check would
+/// reject a strategy that in fact got the ClientHello through. Signature
+/// verification is kept so a corrupted transcript still fails the probe.
+#[derive(Debug)]
+struct ProbeCertVerifier {
+    supported: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for ProbeCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.supported)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.supported)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported.supported_schemes()
+    }
+}
+
+/// Build the shared rustls config used by every probe. The config is built
+/// once and shared by all probes: the per-host detector starts dozens of
+/// probes in parallel, and rebuilding it for each one would add latency.
 fn probe_config() -> Option<Arc<ClientConfig>> {
     static CONFIG: OnceLock<Option<Arc<ClientConfig>>> = OnceLock::new();
     CONFIG.get_or_init(build_probe_config).clone()
@@ -94,6 +178,7 @@ fn build_probe_config() -> Option<Arc<ClientConfig>> {
     // need.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let supported = provider.signature_verification_algorithms;
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .ok()?;
@@ -101,6 +186,9 @@ fn build_probe_config() -> Option<Arc<ClientConfig>> {
     // Browsers offer ALPN; keeping it makes the probe ClientHello look like
     // ordinary browser traffic to the DPI.
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config
+        .dangerous()
+        .set_certificate_verifier(Arc::new(ProbeCertVerifier { supported }));
     Some(Arc::new(config))
 }
 
@@ -172,8 +260,7 @@ pub fn resolve_host(host: &str) -> Vec<SocketAddr> {
 
 /// Run a TLS handshake against `host:443`. The packet engine must apply
 /// `strategy` to the probe's ClientHello (registered via [`ProbePorts`]).
-/// Returns true when the handshake completes and the server certificate is
-/// valid for `host`.
+/// Returns true when the handshake completes.
 pub fn probe(host: &str, strategy: Strategy, timeout: Duration, ports: &ProbePorts) -> bool {
     let host = normalize_host(host);
     if host.is_empty() {
@@ -183,7 +270,7 @@ pub fn probe(host: &str, strategy: Strategy, timeout: Duration, ports: &ProbePor
     if addrs.is_empty() {
         return false;
     }
-    probe_addrs(host, &addrs, strategy, timeout, ports)
+    probe_addrs(host, &addrs, strategy, timeout, ports).is_success()
 }
 
 /// Same as [`probe`], but uses pre-resolved addresses. `addrs` may contain
@@ -195,16 +282,16 @@ pub fn probe_addrs(
     strategy: Strategy,
     timeout: Duration,
     ports: &ProbePorts,
-) -> bool {
+) -> ProbeOutcome {
     let host = normalize_host(host);
     if host.is_empty() || addrs.is_empty() {
-        return false;
+        return ProbeOutcome::TcpFailed;
     }
     let Ok(server_name) = ServerName::try_from(host.to_string()) else {
-        return false;
+        return ProbeOutcome::TcpFailed;
     };
     let Some(config) = probe_config() else {
-        return false;
+        return ProbeOutcome::TcpFailed;
     };
 
     // Per-address budget: split the overall timeout between the addresses, so
@@ -213,6 +300,7 @@ pub fn probe_addrs(
     // several seconds to finish the handshake.
     let per_addr = (timeout / addrs.len() as u32).max(Duration::from_millis(250));
     let deadline = Instant::now() + timeout;
+    let mut best = ProbeOutcome::TcpFailed;
     for &addr in addrs {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -228,75 +316,109 @@ pub fn probe_addrs(
         ) else {
             continue;
         };
-        let attempt_left = attempt_deadline.saturating_duration_since(Instant::now());
-        if attempt_left.is_zero() {
-            continue;
+        let outcome = probe_stream(&config, &server_name, &mut stream, attempt_deadline);
+        if outcome.is_success() {
+            return ProbeOutcome::HandshakeComplete;
         }
-        let _ = stream.set_read_timeout(Some(attempt_left));
-        let _ = stream.set_write_timeout(Some(attempt_left));
-        let _ = stream.set_nodelay(true);
-
-        let Some((mut conn, hello)) = build_hello(&config, &server_name) else {
-            return false;
-        };
-        if stream.write_all(&hello).is_err() {
-            continue;
-        }
-
-        let mut buf = [0u8; 16384];
-        let mut failed = false;
-        while Instant::now() < attempt_deadline && !failed {
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    // `Read for &[u8]` advances the slice itself, so
-                    // `read_tls` consumes the bytes we just fed it.
-                    let mut cursor: &[u8] = &buf[..n];
-                    while !cursor.is_empty() {
-                        let used = match conn.read_tls(&mut cursor) {
-                            Ok(used) => used,
-                            Err(_) => {
-                                failed = true;
-                                break;
-                            }
-                        };
-                        if used == 0 {
-                            break;
-                        }
-                        match conn.process_new_packets() {
-                            Ok(_) => {
-                                // TLS 1.3: the client must send its Finished
-                                // message before the handshake is complete.
-                                if !flush_tls(&mut conn, &mut stream) {
-                                    failed = true;
-                                    break;
-                                }
-                                if !conn.is_handshaking() {
-                                    return true;
-                                }
-                            }
-                            Err(_) => {
-                                failed = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        || error.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    break;
-                }
-                Err(_) => break,
-            }
-        }
-        if !conn.is_handshaking() {
-            return true;
+        if outcome_rank(outcome) > outcome_rank(best) {
+            best = outcome;
         }
         // Try the next address if the failure was quick and time remains.
     }
-    false
+    best
+}
+
+/// Higher rank wins when picking the most informative outcome across addresses.
+fn outcome_rank(outcome: ProbeOutcome) -> u8 {
+    match outcome {
+        ProbeOutcome::HandshakeComplete => 3,
+        ProbeOutcome::ServerResponded => 2,
+        ProbeOutcome::NoResponse => 1,
+        ProbeOutcome::TcpFailed => 0,
+    }
+}
+
+/// Run the TLS handshake on an already-connected probe socket and classify how
+/// far it got. The engine applies `strategy` to the ClientHello written here.
+fn probe_stream(
+    config: &Arc<ClientConfig>,
+    server_name: &ServerName<'static>,
+    stream: &mut TcpStream,
+    attempt_deadline: Instant,
+) -> ProbeOutcome {
+    let attempt_left = attempt_deadline.saturating_duration_since(Instant::now());
+    if attempt_left.is_zero() {
+        return ProbeOutcome::TcpFailed;
+    }
+    let _ = stream.set_read_timeout(Some(attempt_left));
+    let _ = stream.set_write_timeout(Some(attempt_left));
+    let _ = stream.set_nodelay(true);
+
+    let Some((mut conn, hello)) = build_hello(config, server_name) else {
+        return ProbeOutcome::TcpFailed;
+    };
+    if stream.write_all(&hello).is_err() {
+        return ProbeOutcome::TcpFailed;
+    }
+
+    let mut buf = [0u8; 16384];
+    let mut server_bytes = false;
+    let mut failed = false;
+    while Instant::now() < attempt_deadline && !failed {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                server_bytes = true;
+                // `Read for &[u8]` advances the slice itself, so
+                // `read_tls` consumes the bytes we just fed it.
+                let mut cursor: &[u8] = &buf[..n];
+                while !cursor.is_empty() {
+                    let used = match conn.read_tls(&mut cursor) {
+                        Ok(used) => used,
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    };
+                    if used == 0 {
+                        break;
+                    }
+                    match conn.process_new_packets() {
+                        Ok(_) => {
+                            // TLS 1.3: the client must send its Finished
+                            // message before the handshake is complete.
+                            if !flush_tls(&mut conn, stream) {
+                                failed = true;
+                                break;
+                            }
+                            if !conn.is_handshaking() {
+                                return ProbeOutcome::HandshakeComplete;
+                            }
+                        }
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    if !conn.is_handshaking() {
+        return ProbeOutcome::HandshakeComplete;
+    }
+    if server_bytes {
+        ProbeOutcome::ServerResponded
+    } else {
+        ProbeOutcome::NoResponse
+    }
 }
 
 /// Send any bytes rustls queued (for example the TLS 1.3 client Finished).
@@ -333,6 +455,26 @@ mod tests {
             &ports
         ));
         assert!(ports.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn probe_outcome_success_only_on_completed_handshake() {
+        assert!(ProbeOutcome::HandshakeComplete.is_success());
+        assert!(!ProbeOutcome::ServerResponded.is_success());
+        assert!(!ProbeOutcome::NoResponse.is_success());
+        assert!(!ProbeOutcome::TcpFailed.is_success());
+        // Every outcome carries a human-readable reason for the log.
+        for outcome in [
+            ProbeOutcome::HandshakeComplete,
+            ProbeOutcome::ServerResponded,
+            ProbeOutcome::NoResponse,
+            ProbeOutcome::TcpFailed,
+        ] {
+            assert!(!outcome.describe().is_empty());
+        }
+        // Ranking picks the most informative outcome across addresses.
+        assert!(outcome_rank(ProbeOutcome::HandshakeComplete) > outcome_rank(ProbeOutcome::NoResponse));
+        assert!(outcome_rank(ProbeOutcome::ServerResponded) > outcome_rank(ProbeOutcome::TcpFailed));
     }
 
     #[test]
