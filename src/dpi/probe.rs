@@ -24,6 +24,12 @@ use webpki_roots::TLS_SERVER_ROOTS;
 
 use crate::dpi::strategy::Strategy;
 
+/// DoH endpoints to use as fallback when system DNS returns few or no results.
+const DOH_ENDPOINTS: &[&str] = &[
+    "https://cloudflare-dns.com/dns-query",
+    "https://dns.google/dns-query",
+];
+
 /// Outcome of a single probe attempt, used for diagnostics: it tells apart a
 /// blocked address (no server reply at all) from a host whose server answered
 /// but whose handshake did not finish.
@@ -245,6 +251,10 @@ fn normalize_host(host: &str) -> &str {
 /// the whole fast probe budget. The per-host detector resolves the host once
 /// and shares the result between all candidate probes, so a slow DNS lookup
 /// does not delay dozens of threads.
+///
+/// If system DNS returns few or no results, falls back to DoH (DNS-over-HTTPS)
+/// to get more addresses. This is critical for hosts like googlevideo.com that
+/// may have many IPs but system DNS returns only one.
 pub fn resolve_host(host: &str) -> Vec<SocketAddr> {
     let host = normalize_host(host);
     if host.is_empty() {
@@ -252,10 +262,83 @@ pub fn resolve_host(host: &str) -> Vec<SocketAddr> {
     }
     let mut addrs: Vec<SocketAddr> = match (host, 443u16).to_socket_addrs() {
         Ok(addrs) => addrs.collect(),
-        Err(_) => return Vec::new(),
+        Err(_) => Vec::new(),
     };
+    // If system DNS returned few results, try DoH as fallback.
+    if addrs.len() < 2 {
+        if let Some(doh_addrs) = resolve_via_doh(&host) {
+            // Merge, avoiding duplicates.
+            for addr in doh_addrs {
+                if !addrs.contains(&addr) {
+                    addrs.push(addr);
+                }
+            }
+        }
+    }
     addrs.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 });
     addrs
+}
+
+/// Resolve a hostname via DNS-over-HTTPS. Returns None on failure.
+/// Uses Cloudflare and Google DoH endpoints as fallbacks.
+fn resolve_via_doh(host: &str) -> Option<Vec<SocketAddr>> {
+    use hickory_proto::op::{Message, Query};
+    use hickory_proto::rr::{RData, RecordType};
+    use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
+
+    // Build DNS query for A records.
+    let mut message = Message::query();
+    let name = host.parse().ok()?;
+    message.add_query(Query::query(name, RecordType::A));
+    let mut query_bytes = Vec::new();
+    {
+        let mut encoder = BinEncoder::new(&mut query_bytes);
+        message.emit(&mut encoder).ok()?;
+    }
+
+    // Try each DoH endpoint.
+    for endpoint in DOH_ENDPOINTS {
+        let client = match reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+        {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let response = match client
+            .post(*endpoint)
+            .header("Content-Type", "application/dns-message")
+            .header("Accept", "application/dns-message")
+            .body(query_bytes.clone())
+            .send()
+        {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let body = match response.bytes() {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let answer = match Message::from_vec(body.as_ref()) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let mut addrs = Vec::new();
+        for record in &answer.answers {
+            if record.record_type() == RecordType::A {
+                if let RData::A(ipv4) = &record.data {
+                    addrs.push(SocketAddr::from((ipv4.0, 443)));
+                }
+            }
+        }
+        if !addrs.is_empty() {
+            return Some(addrs);
+        }
+    }
+    None
 }
 
 /// Run a TLS handshake against `host:443`. The packet engine must apply

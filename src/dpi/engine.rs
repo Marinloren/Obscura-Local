@@ -54,6 +54,8 @@ pub struct EngineConfig {
     pub block_quic: bool,
     /// Pick a strategy per SNI host by probing it (smart and auto modes).
     pub per_host: bool,
+    /// UDP destination ports to intercept for voice/video apps (Discord, etc.).
+    pub udp_ports: Vec<u16>,
 }
 
 impl EngineConfig {
@@ -66,6 +68,7 @@ impl EngineConfig {
             split_position: config.split_position,
             block_quic: config.block_quic,
             per_host: !config.mode.eq_ignore_ascii_case("manual"),
+            udp_ports: config.udp_ports.clone(),
         }
     }
 
@@ -81,10 +84,32 @@ impl EngineConfig {
                 .collect();
             format!("tcp and ({})", ports.join(" or "))
         };
+        // Build UDP filter: QUIC (443) if block_quic, plus explicit udp_ports.
+        let mut udp_parts = Vec::new();
         if self.block_quic {
+            udp_parts.push("udp.DstPort == 443".to_string());
+        }
+        if !self.udp_ports.is_empty() {
+            let udp_ports: Vec<String> = self
+                .udp_ports
+                .iter()
+                .map(|port| format!("udp.DstPort == {port}"))
+                .collect();
+            udp_parts.push(format!("({})", udp_ports.join(" or ")));
+        }
+        // Backward-compatible format when only QUIC blocking is enabled.
+        if udp_parts.len() == 1 && self.block_quic && self.udp_ports.is_empty() {
             format!("outbound and (({tcp}) or (udp and udp.DstPort == 443))")
-        } else {
+        } else if udp_parts.is_empty() {
             format!("outbound and {tcp}")
+        } else {
+            // Correct syntax: outbound and (tcp_part or udp_part)
+            let udp_filter = if udp_parts.len() == 1 {
+                udp_parts[0].clone()
+            } else {
+                format!("({})", udp_parts.join(" or "))
+            };
+            format!("outbound and (({tcp}) or (udp and {udp_filter}))")
         }
     }
 }
@@ -1840,7 +1865,9 @@ mod tests {
 
     #[test]
     fn filter_lists_ports() {
-        let engine = EngineConfig::from(&config(), Strategy::new(StrategyKind::Split));
+        let mut dpi = config();
+        dpi.udp_ports.clear(); // Test backward-compatible format.
+        let engine = EngineConfig::from(&dpi, Strategy::new(StrategyKind::Split));
         assert_eq!(
             engine.filter(),
             "outbound and ((tcp and (tcp.DstPort == 443)) or (udp and udp.DstPort == 443))"
@@ -1852,13 +1879,16 @@ mod tests {
         let mut dpi = config();
         dpi.ports.clear();
         dpi.block_quic = false;
+        dpi.udp_ports.clear(); // Test backward-compatible format.
         let engine = EngineConfig::from(&dpi, Strategy::new(StrategyKind::Split));
         assert_eq!(engine.filter(), "outbound and tcp");
     }
 
     #[test]
     fn filter_blocks_quic_udp_443() {
-        let engine = EngineConfig::from(&config(), Strategy::new(StrategyKind::Split));
+        let mut dpi = config();
+        dpi.udp_ports.clear(); // Test backward-compatible format.
+        let engine = EngineConfig::from(&dpi, Strategy::new(StrategyKind::Split));
         assert!(engine.filter().contains("udp and udp.DstPort == 443"));
     }
 
