@@ -275,6 +275,24 @@
   answer the ClientHello / handshake not completed), so the log tells apart an
   IP-level block, an SNI block and a handshake failure.
 
+## 1.5.6 — UDP ports for voice apps, DoH fallback for probes
+- Feedback on 1.5.5: the Discord voice channel would not connect and video
+  from some sites still did not load. The engine only intercepted TCP (plus
+  dropping QUIC on UDP 443), so voice traffic (DTLS/SRTP over UDP on high
+  ports) was never touched, and the probe resolved `rr*.googlevideo.com`
+  through the system DNS, which returned a single address.
+- `DpiConfig.udp_ports` (default 50000–50099, the Discord voice range) is
+  added to the WinDivert filter, so outgoing packets to those UDP ports now
+  pass through the engine; `block_quic` still drops UDP 443. The filter keeps
+  its previous exact format when `udp_ports` is empty, so existing setups and
+  tests are unaffected.
+- `probe::resolve_host` falls back to DNS-over-HTTPS (Cloudflare, Google) when
+  the system resolver returns fewer than two addresses, merging the results
+  without duplicates. Probes for hosts like `rr*---sn-*.googlevideo.com` now
+  get several candidate addresses instead of one.
+- Tests updated for the new filter format; `cargo test`: 162 passed, 0 failed,
+  1 ignored.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.
