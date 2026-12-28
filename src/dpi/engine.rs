@@ -388,9 +388,9 @@ impl EngineInner {
                 None
             }
             None => {
-                // Reuse a strategy proven for a sibling subdomain: all
-                // rr*.googlevideo.com hosts, for example, share the strategy
-                // found for the first one instead of probing each video host.
+                // Reuse a strategy proven for the base domain before probing:
+                // all rr*.googlevideo.com hosts, for example, share the strategy
+                // found for googlevideo.com instead of probing each video host.
                 let shared = base_domain(&key).and_then(|base| {
                     self.host_cache.lock().ok().and_then(|cache| {
                         match cache.get(&base) {
@@ -409,8 +409,17 @@ impl EngineInner {
                     }
                     return Some(strategy);
                 }
+                // No cached strategy for this host or its base domain: probe.
                 if let Ok(mut cache) = self.host_cache.lock() {
                     cache.insert(key.clone(), HostState::Probing);
+                    // Also mark the base domain as probing so sibling subdomains
+                    // (e.g. all rr*.googlevideo.com) wait for this probe instead
+                    // of starting their own in parallel.
+                    if let Some(base) = base_domain(&key) {
+                        cache
+                            .entry(base)
+                            .or_insert(HostState::Probing);
+                    }
                 }
                 self.hold(&key, packet);
                 self.spawn_probe(key, sni.clone(), false);
@@ -876,6 +885,14 @@ impl EngineInner {
                 outbound_count: 0,
                 responded: false,
             });
+            // Log the first outbound voice UDP packet so we can see whether the
+            // filter captures Discord voice traffic at all.
+            if entry.outbound_count == 0 {
+                self.logger.info(format!(
+                    "DPI: UDP голосовой поток {} → порт {}, жду ответ",
+                    key, dst_port
+                ));
+            }
             entry.last_out = now;
             entry.outbound_count = entry.outbound_count.saturating_add(1);
             let timeout = Duration::from_secs(UDP_STALL_TIMEOUT_SECS);
@@ -920,6 +937,12 @@ impl EngineInner {
     fn note_udp_inbound(&self, key: &str) {
         if let Ok(mut flows) = self.udp_flows.lock() {
             if let Some(flow) = flows.get_mut(key) {
+                if !flow.responded {
+                    self.logger.info(format!(
+                        "DPI: UDP голосовой поток {} — получен ответ, путь рабочий",
+                        key
+                    ));
+                }
                 flow.responded = true;
             }
         }
