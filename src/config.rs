@@ -134,6 +134,14 @@ pub struct DpiConfig {
     /// only triggers when a flow gets no response within the stall window, so a
     /// working UDP path is never touched.
     pub auto_block_stalled_udp: bool,
+    /// UDP destination ports used by games (Steam, Xbox, Source/Source2, Unreal,
+    /// Minecraft Bedrock, Blizzard, ...). Tracked with the fast stall threshold;
+    /// with `auto_detect_udp` on, any other UDP port is detected too.
+    pub game_ports: Vec<u16>,
+    /// Capture all UDP traffic (both directions) so game and voice flows on any
+    /// port are seen and a blocked path can be detected without a port list.
+    /// When off, only `udp_ports`/`game_ports` and QUIC are captured.
+    pub auto_detect_udp: bool,
 }
 
 impl Default for DpiConfig {
@@ -153,8 +161,38 @@ impl Default for DpiConfig {
             // Discord voice uses UDP 50000-50099; intercept that whole range.
             udp_ports: (50000..=50099).collect(),
             auto_block_stalled_udp: true,
+            // Common game UDP ports; auto_detect_udp covers everything else.
+            game_ports: default_game_ports(),
+            auto_detect_udp: true,
         }
     }
+}
+
+/// Default UDP ports used by popular games and game platforms. These get the
+/// fast stalled-path threshold; with `auto_detect_udp` on, any other UDP port is
+/// detected too, so this list is a starting point rather than a limitation.
+fn default_game_ports() -> Vec<u16> {
+    let mut ports = Vec::new();
+    // Xbox Live.
+    ports.push(3074);
+    // STUN/TURN (Steam voice, many games).
+    ports.push(3478);
+    ports.push(3479);
+    // Steam Remote Play.
+    ports.push(4379);
+    ports.push(4380);
+    // Blizzard / Quake / legacy Source.
+    ports.extend(6112..=6119);
+    // Unreal Engine.
+    ports.extend(7777..=7788);
+    // Minecraft Bedrock.
+    ports.push(19132);
+    ports.push(19133);
+    // Legacy Source engine.
+    ports.extend(26000..=26005);
+    // Steam client, Source/Source2 dedicated servers, Steam voice.
+    ports.extend(27000..=27100);
+    ports
 }
 
 impl Default for ServerConfig {

@@ -316,6 +316,32 @@
   more segment-overlap variants, wider TTL sweep) is used for the re-probe.
 - `cargo test`: 171 passed, 0 failed, 1 ignored.
 
+## 1.5.8 — game UDP auto-detection, passive strategy confirmation, cache fix
+- Feedback on 1.5.7: games were not detected at all (no port or traffic
+  detection), Discord voice still would not connect, and YouTube loaded slowly
+  because learned strategies were not reused.
+- Game support: new `game_ports` config (Xbox 3074, STUN 3478-3479, Steam
+  Remote 4379-4380, Blizzard/Quake 6112-6119, Unreal 7777-7788, Minecraft
+  Bedrock 19132-19133, legacy Source 26000-26005, Steam/Source2 27000-27100)
+  and `auto_detect_udp` (on by default) which captures all UDP in both
+  directions, so a game or voice flow on any port is seen. Auto-detected ports
+  use a conservative stall threshold (4 packets / 6 s) versus the fast one for
+  explicit voice/game ports (2 packets / 4 s). Well-known service ports (DNS,
+  DHCP, NTP, NetBIOS, STUN/mDNS, IPsec, OpenVPN) and loopback are never tracked
+  or dropped.
+- Passive strategy confirmation: the active probe may never confirm a strategy
+  because its own ClientHello can be fingerprint-blocked by the DPI. A new
+  background thread now confirms a strategy from real browser traffic: if a host
+  whose ClientHello was modified stays stable (no retransmission) for 8 seconds,
+  the strategy is cached for the host and its base domain, exactly like a probe
+  success. A stalled host is removed from the pending set so a failing strategy
+  is never cached.
+- Cache fix: `remember` now saves the strategy for the exact host AND its base
+  domain (it previously saved only the base domain), so `rr*---sn-*.googlevideo.com`
+  hosts reuse the `googlevideo.com` strategy instead of re-probing.
+- Added `FakeDataNoAck` (fake ClientHello without ACK) to the probe candidates.
+- `cargo test`: 175 passed, 0 failed, 1 ignored.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.

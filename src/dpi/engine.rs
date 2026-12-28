@@ -58,6 +58,13 @@ pub struct EngineConfig {
     pub udp_ports: Vec<u16>,
     /// Auto-detect a blocked UDP path and drop further outbound UDP to it.
     pub auto_block_stalled_udp: bool,
+    /// UDP destination ports used by games (Steam, Xbox, Source, Unreal, ...).
+    /// Treated like voice ports for stalled-path detection, but a lower-priority
+    /// set: with `auto_detect_udp` on, any other UDP port is detected too.
+    pub game_ports: Vec<u16>,
+    /// Capture all UDP traffic (both directions) so game and voice flows on any
+    /// port are seen and a blocked path can be detected without a port list.
+    pub auto_detect_udp: bool,
 }
 
 impl EngineConfig {
@@ -72,6 +79,8 @@ impl EngineConfig {
             per_host: !config.mode.eq_ignore_ascii_case("manual"),
             udp_ports: config.udp_ports.clone(),
             auto_block_stalled_udp: config.auto_block_stalled_udp,
+            game_ports: config.game_ports.clone(),
+            auto_detect_udp: config.auto_detect_udp,
         }
     }
 
@@ -82,6 +91,11 @@ impl EngineConfig {
     /// voice UDP ports. When stalled-UDP detection is on it also captures the
     /// matching *inbound* UDP replies (source port in the voice range) so the
     /// engine can tell a blocked voice path from a working one.
+    ///
+    /// With `auto_detect_udp` on, all UDP traffic in both directions is captured
+    /// so game and voice flows on any port are seen and a blocked path can be
+    /// detected without a port list; the explicit port lists then only tune the
+    /// detection thresholds.
     pub fn filter(&self) -> String {
         let tcp = if self.ports.is_empty() {
             "tcp".to_string()
@@ -93,19 +107,29 @@ impl EngineConfig {
                 .collect();
             format!("tcp and ({})", ports.join(" or "))
         };
-        // Outbound UDP clauses: QUIC (443) when blocking, plus voice ports.
+        // Auto-detect mode: capture every UDP packet in both directions. The
+        // engine passes through everything it does not act on, so this only
+        // adds observation of game/voice flows on arbitrary ports.
+        if self.auto_detect_udp {
+            return format!("(outbound and {tcp}) or (outbound and udp) or (inbound and udp)");
+        }
+        // Outbound UDP clauses: QUIC (443) when blocking, plus voice/game ports.
         let mut udp_out_parts = Vec::new();
         if self.block_quic {
             udp_out_parts.push("udp.DstPort == 443".to_string());
         }
-        if !self.udp_ports.is_empty() {
-            udp_out_parts.push(udp_port_range_clause("udp.DstPort", &self.udp_ports));
+        let mut tracked = self.udp_ports.clone();
+        tracked.extend_from_slice(&self.game_ports);
+        tracked.sort_unstable();
+        tracked.dedup();
+        if !tracked.is_empty() {
+            udp_out_parts.push(udp_port_range_clause("udp.DstPort", &tracked));
         }
-        // Backward-compatible simple forms when there are no voice ports.
+        // Backward-compatible simple forms when there are no tracked ports.
         if udp_out_parts.is_empty() {
             return format!("outbound and {tcp}");
         }
-        if udp_out_parts.len() == 1 && self.block_quic && self.udp_ports.is_empty() {
+        if udp_out_parts.len() == 1 && self.block_quic && tracked.is_empty() {
             return format!("outbound and (({tcp}) or (udp and udp.DstPort == 443))");
         }
         let udp_out = if udp_out_parts.len() == 1 {
@@ -114,9 +138,9 @@ impl EngineConfig {
             format!("udp and ({})", udp_out_parts.join(" or "))
         };
         let mut filter = format!("outbound and (({tcp}) or ({udp_out}))");
-        // Capture inbound voice replies so stalled-UDP detection can see them.
-        if self.auto_block_stalled_udp && !self.udp_ports.is_empty() {
-            let inbound = udp_port_range_clause("udp.SrcPort", &self.udp_ports);
+        // Capture inbound replies so stalled-UDP detection can see them.
+        if self.auto_block_stalled_udp && !tracked.is_empty() {
+            let inbound = udp_port_range_clause("udp.SrcPort", &tracked);
             filter.push_str(&format!(" or (inbound and udp and {inbound})"));
         }
         filter
@@ -167,6 +191,12 @@ fn push_run(clause: &mut String, field: &str, start: u16, end: u16) {
     } else {
         clause.push_str(&format!("{field} >= {start} and {field} <= {end}"));
     }
+}
+
+/// Whether `port` is a well-known UDP service that must never be tracked or
+/// auto-blocked (DNS, DHCP, NTP, NetBIOS, STUN/mDNS, IPsec/IKE, OpenVPN).
+fn is_well_known_udp_port(port: u16) -> bool {
+    WELL_KNOWN_UDP_PORTS.contains(&port)
 }
 
 /// Counters shown in the UI and logs.
@@ -284,6 +314,11 @@ struct EngineInner {
     /// Hosts already escalated to the expanded strategy set, so a single stall
     /// does not trigger repeated re-probes.
     escalated: Mutex<HashSet<String>>,
+    /// Strategy applied to real traffic per host, with the time it was first
+    /// applied. A strategy that keeps the connection stable (no stall) for the
+    /// passive-confirmation window is confirmed and cached, even when the active
+    /// probe could not verify it (the probe's own ClientHello may be blocked).
+    applied: Mutex<HashMap<String, (Strategy, Instant)>>,
 }
 
 /// The running DPI engine.
@@ -319,6 +354,7 @@ impl Engine {
             udp_blocked: Mutex::new(HashSet::new()),
             tcp_stall: Mutex::new(HashMap::new()),
             escalated: Mutex::new(HashSet::new()),
+            applied: Mutex::new(HashMap::new()),
         });
         Self { inner, stop }
     }
@@ -464,12 +500,85 @@ impl EngineInner {
         if strategy.kind == StrategyKind::None {
             return;
         }
-        if let Some(base) = base_domain(key) {
-            if let Ok(mut cache) = self.host_cache.lock() {
+        if let Ok(mut cache) = self.host_cache.lock() {
+            // Save for the exact host.
+            cache.insert(key.to_string(), HostState::Ready(strategy));
+            // Also save for the base domain so sibling subdomains reuse it.
+            if let Some(base) = base_domain(key) {
                 cache.insert(base, HostState::Ready(strategy));
             }
         }
         self.persist_cache();
+    }
+
+    /// Record the strategy applied to a host's real traffic, with the time it
+    /// was first applied. Re-applying the same strategy keeps the original
+    /// timer; switching to a different strategy resets it. A stalled host is
+    /// removed by [`escalate_host`](Self::escalate_host) so a failing strategy
+    /// is never passively confirmed.
+    fn note_applied(&self, key: &str, strategy: Strategy) {
+        if strategy.kind == StrategyKind::None || strategy.kind == StrategyKind::Auto {
+            return;
+        }
+        if let Ok(mut applied) = self.applied.lock() {
+            let same = matches!(applied.get(key), Some((prev, _)) if *prev == strategy);
+            if !same {
+                applied.insert(key.to_string(), (strategy, Instant::now()));
+            }
+        }
+    }
+
+    /// Confirm strategies that have kept a host's connection stable for
+    /// [`PASSIVE_CONFIRM_SECS`]. The active probe may never confirm a strategy
+    /// (its own ClientHello can be fingerprint-blocked by the DPI), so real
+    /// browser traffic is the reliable signal: a host whose ClientHello is not
+    /// retransmitted after the strategy is applied has a working path.
+    fn sweep_passive_confirmations(&self, now: Instant) {
+        let window = Duration::from_secs(PASSIVE_CONFIRM_SECS);
+        let due: Vec<(String, Strategy)> = {
+            let mut applied = match self.applied.lock() {
+                Ok(applied) => applied,
+                Err(_) => return,
+            };
+            let mut due = Vec::new();
+            applied.retain(|host, (strategy, first)| {
+                if now.saturating_duration_since(*first) >= window {
+                    due.push((host.clone(), *strategy));
+                    false
+                } else {
+                    true
+                }
+            });
+            due
+        };
+        for (host, strategy) in due {
+            if strategy.kind == StrategyKind::None {
+                continue;
+            }
+            self.remember(&host, strategy);
+            if is_reusable_fallback(strategy.kind) {
+                if let Ok(mut preferred) = self.preferred.lock() {
+                    *preferred = Some(strategy);
+                }
+            }
+            self.logger.info(format!(
+                "DPI: {host} — стратегия подтверждена трафиком (соединение стабильно {} с): {}",
+                window.as_secs(),
+                strategy.describe()
+            ));
+        }
+    }
+
+    /// Background loop that periodically sweeps passive confirmations until the
+    /// engine is stopped.
+    fn confirm_loop(self: &Arc<Self>, stop: Arc<AtomicBool>) {
+        while !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_secs(2));
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            self.sweep_passive_confirmations(Instant::now());
+        }
     }
 
     /// Write all confirmed host/base-domain strategies to the cache file.
@@ -743,6 +852,11 @@ impl EngineInner {
                 }
             }
         }
+        // Record the strategy applied to real traffic so a connection that stays
+        // stable can passively confirm it (see `sweep_passive_confirmations`).
+        if let Some(sni) = &client_hello.sni {
+            self.note_applied(&sni.to_ascii_lowercase(), strategy);
+        }
         self.apply(strategy, packet);
     }
 
@@ -805,6 +919,11 @@ impl EngineInner {
         self.logger.warn(format!(
             "DPI: {key} — соединение зависло (сервер не ответил на ClientHello), перепробую стратегии"
         ));
+        // The current strategy failed for this host: drop any pending passive
+        // confirmation so it is not cached as working.
+        if let Ok(mut applied) = self.applied.lock() {
+            applied.remove(key);
+        }
         if let Ok(mut cache) = self.host_cache.lock() {
             cache.insert(key.to_string(), HostState::Probing);
         }
@@ -813,9 +932,10 @@ impl EngineInner {
     }
 
     /// Handle a UDP packet. Returns `true` when the packet must be dropped (not
-    /// re-injected): QUIC, or outbound voice UDP to a port confirmed blocked.
-    /// Outbound voice flows are tracked and inbound replies mark them answered,
-    /// so only genuinely dead paths are blocked.
+    /// re-injected): QUIC, or outbound UDP to a port confirmed blocked.
+    /// Outbound flows are tracked (voice/game ports with a fast threshold, any
+    /// other port with a conservative one) and inbound replies mark them
+    /// answered, so only genuinely dead paths are blocked.
     fn handle_udp(&self, packet: &Packet, header_len: usize) -> bool {
         let outbound = packet_is_outbound(&packet.addr).unwrap_or(true);
         let Some(udp) = packet::parse_udp(&packet.data, header_len) else {
@@ -827,25 +947,33 @@ impl EngineInner {
                 self.bump(|stats| stats.quic_blocked += 1);
                 return true;
             }
-            if self.config.auto_block_stalled_udp && self.is_voice_port(udp.dst_port) {
+            if self.config.auto_block_stalled_udp {
                 // Already confirmed blocked: keep dropping to force TCP fallback.
                 if self.is_udp_blocked(udp.dst_port) {
                     self.bump(|stats| stats.udp_blocked += 1);
                     return true;
                 }
-                let key = udp_remote(packet, true)
-                    .map(|(ip, port)| format!("{ip}:{port}"))
-                    .unwrap_or_else(|| format!("?:{}", udp.dst_port));
-                self.note_udp_outbound(&key, udp.dst_port, Instant::now());
-                if self.is_udp_blocked(udp.dst_port) {
-                    self.bump(|stats| stats.udp_blocked += 1);
-                    return true;
+                // Skip loopback (the local DNS proxy and other local services)
+                // and well-known service ports: never track or block those.
+                let trackable = udp_remote(packet, true).is_some_and(|(ip, _)| {
+                    !ip.is_loopback() && !is_well_known_udp_port(udp.dst_port)
+                });
+                if trackable {
+                    let key = udp_remote(packet, true)
+                        .map(|(ip, port)| format!("{ip}:{port}"))
+                        .unwrap_or_else(|| format!("?:{}", udp.dst_port));
+                    self.note_udp_outbound(&key, udp.dst_port, Instant::now());
+                    if self.is_udp_blocked(udp.dst_port) {
+                        self.bump(|stats| stats.udp_blocked += 1);
+                        return true;
+                    }
                 }
             }
             return false;
         }
-        // Inbound: an answer from a voice port marks that flow as alive.
-        if self.config.auto_block_stalled_udp && self.is_voice_port(udp.src_port) {
+        // Inbound: an answer from the remote marks that flow as alive so it is
+        // never blocked. Works for any tracked flow (voice, game or auto).
+        if self.config.auto_block_stalled_udp {
             if let Some((ip, port)) = udp_remote(packet, false) {
                 self.note_udp_inbound(&format!("{ip}:{port}"));
             }
@@ -853,9 +981,20 @@ impl EngineInner {
         false
     }
 
-    /// Whether `port` is one of the configured voice/game UDP ports.
+    /// Whether `port` is one of the explicitly configured voice UDP ports.
     fn is_voice_port(&self, port: u16) -> bool {
         self.config.udp_ports.contains(&port)
+    }
+
+    /// Whether `port` is one of the explicitly configured game UDP ports.
+    fn is_game_port(&self, port: u16) -> bool {
+        self.config.game_ports.contains(&port)
+    }
+
+    /// Whether `port` is in either explicit list (voice or game). Explicit ports
+    /// use the fast stall threshold; other ports use the conservative one.
+    fn is_tracked_port(&self, port: u16) -> bool {
+        self.is_voice_port(port) || self.is_game_port(port)
     }
 
     /// Whether `port` was confirmed blocked (no reply) and is now dropped.
@@ -863,10 +1002,12 @@ impl EngineInner {
         self.udp_blocked.lock().map(|set| set.contains(&port)).unwrap_or(false)
     }
 
-    /// Record an outbound voice UDP packet and sweep for stalled flows. A flow
-    /// with several outbound packets and no reply within [`UDP_STALL_TIMEOUT`]
-    /// is treated as a blocked path: its port is added to the drop list and the
-    /// reason logged, so the application falls back to TCP.
+    /// Record an outbound UDP packet and sweep for stalled flows. A flow with no
+    /// reply within its threshold is treated as a blocked path: its port is added
+    /// to the drop list and the reason logged, so the application falls back to
+    /// TCP. Explicit voice/game ports use [`UDP_STALL_TIMEOUT_SECS`] and two
+    /// packets; auto-detected ports use [`UDP_AUTO_TIMEOUT_SECS`] and more
+    /// packets, so transient loss on an unknown port is not mistaken for a block.
     fn note_udp_outbound(&self, key: &str, dst_port: u16, now: Instant) {
         let mut stalled_ports = Vec::new();
         {
@@ -885,27 +1026,40 @@ impl EngineInner {
                 outbound_count: 0,
                 responded: false,
             });
-            // Log the first outbound voice UDP packet so we can see whether the
-            // filter captures Discord voice traffic at all.
-            if entry.outbound_count == 0 {
+            // Log the first outbound packet of an explicit voice/game flow so we
+            // can see whether the filter captures Discord/game traffic at all.
+            // Auto-detected ports are only logged when they are blocked, to keep
+            // the log readable.
+            let explicit = self.is_tracked_port(dst_port);
+            if entry.outbound_count == 0 && explicit {
                 self.logger.info(format!(
-                    "DPI: UDP голосовой поток {} → порт {}, жду ответ",
+                    "DPI: UDP поток {} → порт {} (голос/игра), жду ответ",
                     key, dst_port
                 ));
             }
             entry.last_out = now;
             entry.outbound_count = entry.outbound_count.saturating_add(1);
-            let timeout = Duration::from_secs(UDP_STALL_TIMEOUT_SECS);
             let mut remove = Vec::new();
             for (flow_key, flow) in flows.iter() {
-                if flow.responded || flow.outbound_count < 2 {
+                if flow.responded {
                     continue;
                 }
-                if now.saturating_duration_since(flow.first_out) >= timeout {
-                    if let Some(port) = flow_key.rsplit(':').next().and_then(|p| p.parse::<u16>().ok())
-                    {
-                        stalled_ports.push(port);
-                    }
+                let port = flow_key
+                    .rsplit(':')
+                    .next()
+                    .and_then(|p| p.parse::<u16>().ok());
+                let Some(port) = port else { continue };
+                let explicit = self.is_tracked_port(port);
+                let (min_packets, timeout) = if explicit {
+                    (2, UDP_STALL_TIMEOUT_SECS)
+                } else {
+                    (UDP_AUTO_MIN_PACKETS, UDP_AUTO_TIMEOUT_SECS)
+                };
+                if flow.outbound_count < min_packets {
+                    continue;
+                }
+                if now.saturating_duration_since(flow.first_out) >= Duration::from_secs(timeout) {
+                    stalled_ports.push(port);
                     remove.push(flow_key.clone());
                 }
             }
@@ -933,13 +1087,13 @@ impl EngineInner {
         let _ = dst_port;
     }
 
-    /// Mark a voice flow as answered by an inbound reply so it is never blocked.
+    /// Mark a flow as answered by an inbound reply so it is never blocked.
     fn note_udp_inbound(&self, key: &str) {
         if let Ok(mut flows) = self.udp_flows.lock() {
             if let Some(flow) = flows.get_mut(key) {
                 if !flow.responded {
                     self.logger.info(format!(
-                        "DPI: UDP голосовой поток {} — получен ответ, путь рабочий",
+                        "DPI: UDP поток {} — получен ответ, путь рабочий",
                         key
                     ));
                 }
@@ -1468,6 +1622,25 @@ const TCP_STALL_RETRANSMISSIONS: u32 = 2;
 /// treated as blocked and dropped to force a TCP fallback.
 const UDP_STALL_TIMEOUT_SECS: u64 = 4;
 
+/// Auto-detected UDP flows (ports outside the explicit voice/game lists) use a
+/// more conservative threshold than known voice/game ports, so a transient loss
+/// on an unknown port is not mistaken for a blocked path.
+const UDP_AUTO_TIMEOUT_SECS: u64 = 6;
+const UDP_AUTO_MIN_PACKETS: u32 = 4;
+
+/// Well-known UDP service ports that are never tracked or auto-blocked: DNS,
+/// DHCP, NTP, NetBIOS, STUN/mDNS, IPsec/IKE and OpenVPN. Dropping these would
+/// break unrelated system services, and "no reply" is normal for some of them.
+const WELL_KNOWN_UDP_PORTS: &[u16] = &[
+    53, 67, 68, 123, 137, 138, 139, 500, 1701, 1900, 4500, 5353, 1194,
+];
+
+/// Seconds a strategy applied to real traffic must keep the connection stable
+/// (no ClientHello retransmission / stall) before it is passively confirmed and
+/// cached. The active probe may never confirm a strategy (its own ClientHello
+/// can be fingerprint-blocked), so real browser traffic is the reliable signal.
+const PASSIVE_CONFIRM_SECS: u64 = 8;
+
 /// Clear the `TCPChecksum` bit in a WinDivert address.
 ///
 /// `WINDIVERT_ADDRESS` starts with an 8-byte timestamp followed by a 64-bit
@@ -1708,10 +1881,18 @@ impl DpiController {
             }
             engine.preload_host_cache(&learned);
         }
+        let inner_for_confirm = Arc::clone(&engine.inner);
         let handle = std::thread::Builder::new()
             .name("dpi-engine".to_string())
             .spawn(move || engine.run())
             .context("cannot spawn the DPI engine thread")?;
+        // Passive confirmation: a strategy that keeps a host's connection stable
+        // is confirmed from real traffic even when the active probe cannot verify
+        // it (the probe's own ClientHello may be fingerprint-blocked by the DPI).
+        let stop_confirm = Arc::clone(&stop);
+        let _ = std::thread::Builder::new()
+            .name("dpi-confirm".to_string())
+            .spawn(move || inner_for_confirm.confirm_loop(stop_confirm));
 
         let monitor_handle = if smart {
             spawn_monitor(
@@ -1896,6 +2077,10 @@ fn auto_probe_candidates() -> Vec<Strategy> {
         Strategy::new(StrategyKind::FakeBadseq),
         Strategy::new(StrategyKind::FakeBadsum),
         Strategy::new(StrategyKind::FakeMd5Sig),
+        // Fake ClientHello without the ACK flag: some DPI trackers only count
+        // packets with ACK set when matching a flow, so an un-ACKed fake can
+        // desynchronise their state.
+        Strategy::new(StrategyKind::FakeDataNoAck),
         position(StrategyKind::Split, 2),
         Strategy::new(StrategyKind::Split1),
         position(StrategyKind::Disorder, 2),
@@ -2331,6 +2516,8 @@ mod tests {
     fn filter_lists_ports() {
         let mut dpi = config();
         dpi.udp_ports.clear(); // Test backward-compatible format.
+        dpi.game_ports.clear();
+        dpi.auto_detect_udp = false;
         let engine = EngineConfig::from(&dpi, Strategy::new(StrategyKind::Split));
         assert_eq!(
             engine.filter(),
@@ -2344,6 +2531,8 @@ mod tests {
         dpi.ports.clear();
         dpi.block_quic = false;
         dpi.udp_ports.clear(); // Test backward-compatible format.
+        dpi.game_ports.clear();
+        dpi.auto_detect_udp = false;
         let engine = EngineConfig::from(&dpi, Strategy::new(StrategyKind::Split));
         assert_eq!(engine.filter(), "outbound and tcp");
     }
@@ -2352,15 +2541,29 @@ mod tests {
     fn filter_blocks_quic_udp_443() {
         let mut dpi = config();
         dpi.udp_ports.clear(); // Test backward-compatible format.
+        dpi.game_ports.clear();
+        dpi.auto_detect_udp = false;
         let engine = EngineConfig::from(&dpi, Strategy::new(StrategyKind::Split));
         assert!(engine.filter().contains("udp and udp.DstPort == 443"));
+    }
+
+    #[test]
+    fn filter_auto_detect_captures_all_udp_both_directions() {
+        let mut dpi = config();
+        dpi.auto_detect_udp = true;
+        let filter = EngineConfig::from(&dpi, Strategy::new(StrategyKind::Fake)).filter();
+        assert!(filter.contains("outbound and tcp"), "{filter}");
+        assert!(filter.contains("outbound and udp"), "{filter}");
+        assert!(filter.contains("inbound and udp"), "{filter}");
     }
 
     #[test]
     fn filter_captures_inbound_voice_udp_when_auto_block() {
         let mut dpi = config();
         dpi.udp_ports = vec![50000, 50001, 50002];
+        dpi.game_ports.clear();
         dpi.auto_block_stalled_udp = true;
+        dpi.auto_detect_udp = false;
         let filter = EngineConfig::from(&dpi, Strategy::new(StrategyKind::Fake)).filter();
         assert!(
             filter.contains("udp.DstPort >= 50000 and udp.DstPort <= 50002"),
@@ -2377,6 +2580,7 @@ mod tests {
         let mut dpi = config();
         dpi.udp_ports = vec![50000, 50001];
         dpi.auto_block_stalled_udp = false;
+        dpi.auto_detect_udp = false;
         let filter = EngineConfig::from(&dpi, Strategy::new(StrategyKind::Fake)).filter();
         assert!(!filter.contains("inbound"), "{filter}");
     }
@@ -2474,6 +2678,90 @@ mod tests {
         engine.inner.note_udp_inbound("142.251.157.4:50001");
         engine.inner.note_udp_outbound("142.251.157.4:50001", 50001, t1);
         assert!(!engine.inner.is_udp_blocked(50001));
+    }
+
+    #[test]
+    fn game_udp_auto_detected_and_blocked() {
+        let backend = RecordingBackend::new();
+        let engine = Engine::new(
+            EngineConfig::from(&config(), Strategy::new(StrategyKind::Fake)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        // Port 60000 is in neither the voice nor the game list: it is an
+        // auto-detected flow and uses the conservative threshold (4 packets,
+        // 6 s). Fewer packets than that never block, even after a long time.
+        let t0 = Instant::now();
+        engine.inner.note_udp_outbound("203.0.113.7:60000", 60000, t0);
+        engine.inner.note_udp_outbound("203.0.113.7:60000", 60000, t0 + Duration::from_secs(2));
+        engine.inner.note_udp_outbound("203.0.113.7:60000", 60000, t0 + Duration::from_secs(4));
+        assert!(!engine.inner.is_udp_blocked(60000), "3 packets must not block");
+        // The fourth packet past the timeout blocks the port.
+        engine.inner.note_udp_outbound("203.0.113.7:60000", 60000, t0 + Duration::from_secs(7));
+        assert!(engine.inner.is_udp_blocked(60000));
+    }
+
+    #[test]
+    fn well_known_udp_port_is_not_tracked() {
+        let backend = RecordingBackend::new();
+        let engine = Engine::new(
+            EngineConfig::from(&config(), Strategy::new(StrategyKind::Fake)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        // A DNS query (port 53) is a well-known service: handle_udp must pass it
+        // through without tracking, so it can never be auto-blocked.
+        let packet = Packet {
+            data: udp_packet(52000, 53, b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"),
+            addr: addr_with_direction(true),
+        };
+        assert!(!engine.inner.handle_udp(&packet, 20));
+        assert!(engine.inner.udp_flows.lock().unwrap().is_empty());
+        assert!(!engine.inner.is_udp_blocked(53));
+    }
+
+    #[test]
+    fn passive_confirmation_caches_stable_strategy() {
+        let backend = RecordingBackend::new();
+        let engine = Engine::new(
+            EngineConfig::from(&config(), Strategy::new(StrategyKind::Fake)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        let strategy = Strategy {
+            kind: StrategyKind::FakeBadseqSplit,
+            position: 1,
+            ttl: 0,
+        };
+        let t0 = Instant::now();
+        engine.inner.note_applied("rr3---sn-test.googlevideo.com", strategy);
+        // Before the confirmation window elapses nothing is cached yet.
+        engine.inner.sweep_passive_confirmations(t0 + Duration::from_secs(1));
+        assert!(engine.inner.host_cache.lock().unwrap().is_empty());
+        // After the window the strategy is confirmed for the host and its base
+        // domain, exactly like an active-probe success.
+        engine.inner.sweep_passive_confirmations(t0 + Duration::from_secs(10));
+        let cache = engine.inner.host_cache.lock().unwrap();
+        assert_eq!(
+            cache.get("rr3---sn-test.googlevideo.com"),
+            Some(&HostState::Ready(strategy))
+        );
+        assert_eq!(
+            cache.get("googlevideo.com"),
+            Some(&HostState::Ready(strategy))
+        );
     }
 
     #[test]
