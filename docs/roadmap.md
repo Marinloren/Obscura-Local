@@ -342,6 +342,12 @@
 - Added `FakeDataNoAck` (fake ClientHello without ACK) to the probe candidates.
 - `cargo test`: 175 passed, 0 failed, 1 ignored.
 
+## 1.5.9 — release rebuild
+- Rebuilt release after v1.5.8 was published: version bump only (same code as
+  1.5.8: game UDP auto-detection, passive strategy confirmation, cache fix),
+  fresh `dist/obscura-local-1.5.9-windows-x64` folder and zip archive.
+- `cargo test`: 175 passed, 0 failed, 1 ignored.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.
