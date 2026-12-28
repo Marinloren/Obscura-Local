@@ -1,11 +1,11 @@
 //! DPI engine: orchestration, statistics and the auto-probe selector.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -56,6 +56,8 @@ pub struct EngineConfig {
     pub per_host: bool,
     /// UDP destination ports to intercept for voice/video apps (Discord, etc.).
     pub udp_ports: Vec<u16>,
+    /// Auto-detect a blocked UDP path and drop further outbound UDP to it.
+    pub auto_block_stalled_udp: bool,
 }
 
 impl EngineConfig {
@@ -69,10 +71,17 @@ impl EngineConfig {
             block_quic: config.block_quic,
             per_host: !config.mode.eq_ignore_ascii_case("manual"),
             udp_ports: config.udp_ports.clone(),
+            auto_block_stalled_udp: config.auto_block_stalled_udp,
         }
     }
 
     /// WinDivert filter string for the configured ports.
+    ///
+    /// Captures outbound TCP (the ClientHello desynchronisation target) plus
+    /// outbound QUIC (UDP 443, dropped to force a TCP fallback) and outbound
+    /// voice UDP ports. When stalled-UDP detection is on it also captures the
+    /// matching *inbound* UDP replies (source port in the voice range) so the
+    /// engine can tell a blocked voice path from a working one.
     pub fn filter(&self) -> String {
         let tcp = if self.ports.is_empty() {
             "tcp".to_string()
@@ -84,33 +93,79 @@ impl EngineConfig {
                 .collect();
             format!("tcp and ({})", ports.join(" or "))
         };
-        // Build UDP filter: QUIC (443) if block_quic, plus explicit udp_ports.
-        let mut udp_parts = Vec::new();
+        // Outbound UDP clauses: QUIC (443) when blocking, plus voice ports.
+        let mut udp_out_parts = Vec::new();
         if self.block_quic {
-            udp_parts.push("udp.DstPort == 443".to_string());
+            udp_out_parts.push("udp.DstPort == 443".to_string());
         }
         if !self.udp_ports.is_empty() {
-            let udp_ports: Vec<String> = self
-                .udp_ports
-                .iter()
-                .map(|port| format!("udp.DstPort == {port}"))
-                .collect();
-            udp_parts.push(format!("({})", udp_ports.join(" or ")));
+            udp_out_parts.push(udp_port_range_clause("udp.DstPort", &self.udp_ports));
         }
-        // Backward-compatible format when only QUIC blocking is enabled.
-        if udp_parts.len() == 1 && self.block_quic && self.udp_ports.is_empty() {
-            format!("outbound and (({tcp}) or (udp and udp.DstPort == 443))")
-        } else if udp_parts.is_empty() {
-            format!("outbound and {tcp}")
+        // Backward-compatible simple forms when there are no voice ports.
+        if udp_out_parts.is_empty() {
+            return format!("outbound and {tcp}");
+        }
+        if udp_out_parts.len() == 1 && self.block_quic && self.udp_ports.is_empty() {
+            return format!("outbound and (({tcp}) or (udp and udp.DstPort == 443))");
+        }
+        let udp_out = if udp_out_parts.len() == 1 {
+            format!("udp and {}", udp_out_parts[0])
         } else {
-            // Correct syntax: outbound and (tcp_part or udp_part)
-            let udp_filter = if udp_parts.len() == 1 {
-                udp_parts[0].clone()
-            } else {
-                format!("({})", udp_parts.join(" or "))
-            };
-            format!("outbound and (({tcp}) or (udp and {udp_filter}))")
+            format!("udp and ({})", udp_out_parts.join(" or "))
+        };
+        let mut filter = format!("outbound and (({tcp}) or ({udp_out}))");
+        // Capture inbound voice replies so stalled-UDP detection can see them.
+        if self.auto_block_stalled_udp && !self.udp_ports.is_empty() {
+            let inbound = udp_port_range_clause("udp.SrcPort", &self.udp_ports);
+            filter.push_str(&format!(" or (inbound and udp and {inbound})"));
         }
+        filter
+    }
+}
+
+/// Build a WinDivert range clause for a UDP port field. A single port becomes
+/// `field == N`; a contiguous run becomes `field >= lo and field <= hi`; a
+/// sparse set becomes an `or` of equalities.
+fn udp_port_range_clause(field: &str, ports: &[u16]) -> String {
+    let mut sorted = ports.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    match sorted.as_slice() {
+        [single] => format!("{field} == {single}"),
+        _ => {
+            // Collapse contiguous runs to keep the filter short.
+            let mut clause = String::new();
+            let mut run_start = sorted[0];
+            let mut prev = sorted[0];
+            for &port in &sorted[1..] {
+                if port == prev + 1 {
+                    prev = port;
+                    continue;
+                }
+                push_run(&mut clause, field, run_start, prev);
+                run_start = port;
+                prev = port;
+            }
+            push_run(&mut clause, field, run_start, prev);
+            // A sparse set becomes an `or` of runs; wrap it so the clause stays
+            // correct when embedded in a larger `and`/`or` expression.
+            if clause.contains(" or ") {
+                format!("({clause})")
+            } else {
+                clause
+            }
+        }
+    }
+}
+
+fn push_run(clause: &mut String, field: &str, start: u16, end: u16) {
+    if !clause.is_empty() {
+        clause.push_str(" or ");
+    }
+    if start == end {
+        clause.push_str(&format!("{field} == {start}"));
+    } else {
+        clause.push_str(&format!("{field} >= {start} and {field} <= {end}"));
     }
 }
 
@@ -125,6 +180,12 @@ pub struct Stats {
     pub client_hellos: u64,
     /// Outgoing QUIC (UDP 443) packets dropped to force a TCP fallback.
     pub quic_blocked: u64,
+    /// Outgoing voice UDP packets dropped because their path was confirmed
+    /// blocked (no reply), forcing the app onto a TCP fallback.
+    pub udp_blocked: u64,
+    /// Hosts re-probed with the expanded strategy set after a stalled
+    /// connection (ClientHello retransmissions with no server answer).
+    pub stall_reprobes: u64,
 }
 
 /// Public status snapshot used by the GUI and the CLI.
@@ -148,6 +209,37 @@ enum HostState {
     Probing,
     /// The strategy chosen for this host.
     Ready(Strategy),
+}
+
+/// A UDP flow (remote address:port) seen outbound while waiting for a reply.
+/// Used to detect a blocked voice/game path: outbound packets keep going but
+/// no inbound reply ever arrives, so the port is dropped to force a TCP
+/// fallback.
+#[derive(Clone, Debug)]
+struct UdpFlow {
+    /// When the first outbound packet of the flow was seen.
+    first_out: Instant,
+    /// When the most recent outbound packet was seen.
+    last_out: Instant,
+    /// Number of outbound packets seen.
+    outbound_count: u32,
+    /// True once an inbound reply from the remote was observed.
+    responded: bool,
+}
+
+/// Retransmission tracking for a ClientHello whose host already has a strategy.
+/// A browser that retransmits the same ClientHello (same sequence number) is a
+/// sign the server never answered — the connection is stalled (typical for a
+/// blocked video host). After enough retransmissions the host is re-probed with
+/// an expanded strategy set.
+#[derive(Clone, Debug)]
+struct TcpStall {
+    /// TCP sequence number of the ClientHello being tracked.
+    seq: u32,
+    /// When this sequence number was first seen.
+    first_seen: Instant,
+    /// How many times the same sequence number has been retransmitted.
+    retransmissions: u32,
 }
 
 /// Shared state of the running engine. Kept behind an `Arc` so a probe thread
@@ -180,6 +272,18 @@ struct EngineInner {
     stop: Arc<AtomicBool>,
     /// File where learned host strategies are persisted between runs.
     cache_path: Mutex<Option<PathBuf>>,
+    /// Outbound UDP flows awaiting a reply, keyed by "remote_ip:remote_port".
+    /// Drives stalled-UDP (blocked voice/game path) detection.
+    udp_flows: Mutex<HashMap<String, UdpFlow>>,
+    /// Destination UDP ports confirmed blocked (no reply) and now dropped to
+    /// force the application onto a TCP fallback.
+    udp_blocked: Mutex<HashSet<u16>>,
+    /// ClientHello retransmission tracking, keyed by "host|src_port". Used to
+    /// detect a stalled connection (server not answering) and re-probe it.
+    tcp_stall: Mutex<HashMap<String, TcpStall>>,
+    /// Hosts already escalated to the expanded strategy set, so a single stall
+    /// does not trigger repeated re-probes.
+    escalated: Mutex<HashSet<String>>,
 }
 
 /// The running DPI engine.
@@ -211,6 +315,10 @@ impl Engine {
             preferred: Mutex::new(None),
             stop: Arc::clone(&stop),
             cache_path: Mutex::new(None),
+            udp_flows: Mutex::new(HashMap::new()),
+            udp_blocked: Mutex::new(HashSet::new()),
+            tcp_stall: Mutex::new(HashMap::new()),
+            escalated: Mutex::new(HashSet::new()),
         });
         Self { inner, stop }
     }
@@ -305,7 +413,7 @@ impl EngineInner {
                     cache.insert(key.clone(), HostState::Probing);
                 }
                 self.hold(&key, packet);
-                self.spawn_probe(key, sni.clone());
+                self.spawn_probe(key, sni.clone(), false);
                 None
             }
         }
@@ -393,12 +501,12 @@ impl EngineInner {
     }
 
     /// Run the TLS probe for one host in the background and cache the result.
-    fn spawn_probe(self: &Arc<Self>, key: String, sni: String) {
+    fn spawn_probe(self: &Arc<Self>, key: String, sni: String, escalate: bool) {
         let inner = Arc::clone(self);
         let _ = std::thread::Builder::new()
             .name("dpi-probe".to_string())
             .spawn(move || {
-                let detection = detect_host_strategy(&sni, &inner);
+                let detection = detect_host_strategy(&sni, &inner, escalate);
                 if inner.stop.load(Ordering::SeqCst) {
                     return;
                 }
@@ -548,16 +656,11 @@ impl EngineInner {
             }
         };
 
-        // QUIC runs over UDP 443. Blocking it makes browsers fall back to
-        // TCP/TLS, which the ClientHello desynchronisation can handle.
+        // UDP: QUIC (443) is dropped to force a TCP fallback; voice/game ports
+        // are tracked for a blocked-path (no reply) auto-fallback.
         if protocol == 17 {
-            let dst_port = packet
-                .data
-                .get(header_len + 2..header_len + 4)
-                .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]));
-            if self.config.block_quic && dst_port == Some(443) {
-                self.bump(|stats| stats.quic_blocked += 1);
-                return; // drop: do not re-inject
+            if self.handle_udp(packet, header_len) {
+                return; // dropped
             }
             self.pass(packet);
             return;
@@ -566,6 +669,8 @@ impl EngineInner {
             self.pass(packet);
             return;
         }
+        // The WinDivert filter only captures outbound TCP, so every TCP packet
+        // reaching here is an outgoing segment to desynchronise.
 
         let Some(tcp) = packet::parse_tcp(&packet.data, header_len) else {
             self.pass(packet);
@@ -616,7 +721,208 @@ impl EngineInner {
             self.pass(packet);
             return;
         }
+        // A host that already has a strategy but whose ClientHello keeps being
+        // retransmitted is stalled: the server never answered (typical for a
+        // blocked video host). Re-probe it with the expanded strategy set and
+        // hold this packet so it is replayed with the new decision.
+        if self.config.per_host {
+            if let Some(sni) = &client_hello.sni {
+                let key = sni.to_ascii_lowercase();
+                if self.note_tcp_stall(&key, &tcp, Instant::now()) && !self.is_escalated(&key) {
+                    self.escalate_host(&key, packet);
+                    return;
+                }
+            }
+        }
         self.apply(strategy, packet);
+    }
+
+    /// Track ClientHello retransmissions for a host that already has a strategy.
+    /// Returns `true` once the same sequence number has been retransmitted
+    /// enough times to conclude the server is not answering (the connection is
+    /// stalled). Keyed by host and source port so parallel connections to the
+    /// same host are tracked independently.
+    fn note_tcp_stall(&self, key: &str, tcp: &packet::Tcp, now: Instant) -> bool {
+        let stall_key = format!("{key}|{}", tcp.src_port);
+        let mut stalls = match self.tcp_stall.lock() {
+            Ok(stalls) => stalls,
+            Err(_) => return false,
+        };
+        // Bound the table: drop the oldest entries when it grows too large.
+        if stalls.len() >= 256 && !stalls.contains_key(&stall_key) {
+            if let Some(oldest) = stalls.keys().next().cloned() {
+                stalls.remove(&oldest);
+            }
+        }
+        // A fresh entry is the first sighting of this sequence number, not a
+        // retransmission; only count subsequent sightings of the same seq.
+        let existed = stalls.contains_key(&stall_key);
+        let entry = stalls.entry(stall_key).or_insert(TcpStall {
+            seq: tcp.seq,
+            first_seen: now,
+            retransmissions: 0,
+        });
+        if existed {
+            if entry.seq == tcp.seq {
+                entry.retransmissions = entry.retransmissions.saturating_add(1);
+            } else {
+                // A different sequence number means a new connection: reset.
+                entry.seq = tcp.seq;
+                entry.first_seen = now;
+                entry.retransmissions = 0;
+            }
+        }
+        entry.retransmissions >= TCP_STALL_RETRANSMISSIONS
+    }
+
+    /// True when this host has already been escalated to the expanded set.
+    fn is_escalated(&self, key: &str) -> bool {
+        self.escalated.lock().map(|set| set.contains(key)).unwrap_or(false)
+    }
+
+    /// Re-probe a stalled host: drop its cached decision, hold the packet and
+    /// run detection with the expanded strategy set. The held packet is replayed
+    /// once the new decision is ready (see [`flush_pending`]).
+    fn escalate_host(self: &Arc<Self>, key: &str, packet: &Packet) {
+        let already = self
+            .escalated
+            .lock()
+            .map(|mut set| !set.insert(key.to_string()))
+            .unwrap_or(false);
+        if already {
+            return;
+        }
+        self.bump(|stats| stats.stall_reprobes += 1);
+        self.logger.warn(format!(
+            "DPI: {key} — соединение зависло (сервер не ответил на ClientHello), перепробую стратегии"
+        ));
+        if let Ok(mut cache) = self.host_cache.lock() {
+            cache.insert(key.to_string(), HostState::Probing);
+        }
+        self.hold(key, packet);
+        self.spawn_probe(key.to_string(), key.to_string(), true);
+    }
+
+    /// Handle a UDP packet. Returns `true` when the packet must be dropped (not
+    /// re-injected): QUIC, or outbound voice UDP to a port confirmed blocked.
+    /// Outbound voice flows are tracked and inbound replies mark them answered,
+    /// so only genuinely dead paths are blocked.
+    fn handle_udp(&self, packet: &Packet, header_len: usize) -> bool {
+        let outbound = packet_is_outbound(&packet.addr).unwrap_or(true);
+        let Some(udp) = packet::parse_udp(&packet.data, header_len) else {
+            return false;
+        };
+        if outbound {
+            // QUIC runs over UDP 443: drop it so browsers fall back to TCP/TLS.
+            if self.config.block_quic && udp.dst_port == 443 {
+                self.bump(|stats| stats.quic_blocked += 1);
+                return true;
+            }
+            if self.config.auto_block_stalled_udp && self.is_voice_port(udp.dst_port) {
+                // Already confirmed blocked: keep dropping to force TCP fallback.
+                if self.is_udp_blocked(udp.dst_port) {
+                    self.bump(|stats| stats.udp_blocked += 1);
+                    return true;
+                }
+                let key = udp_remote(packet, true)
+                    .map(|(ip, port)| format!("{ip}:{port}"))
+                    .unwrap_or_else(|| format!("?:{}", udp.dst_port));
+                self.note_udp_outbound(&key, udp.dst_port, Instant::now());
+                if self.is_udp_blocked(udp.dst_port) {
+                    self.bump(|stats| stats.udp_blocked += 1);
+                    return true;
+                }
+            }
+            return false;
+        }
+        // Inbound: an answer from a voice port marks that flow as alive.
+        if self.config.auto_block_stalled_udp && self.is_voice_port(udp.src_port) {
+            if let Some((ip, port)) = udp_remote(packet, false) {
+                self.note_udp_inbound(&format!("{ip}:{port}"));
+            }
+        }
+        false
+    }
+
+    /// Whether `port` is one of the configured voice/game UDP ports.
+    fn is_voice_port(&self, port: u16) -> bool {
+        self.config.udp_ports.contains(&port)
+    }
+
+    /// Whether `port` was confirmed blocked (no reply) and is now dropped.
+    fn is_udp_blocked(&self, port: u16) -> bool {
+        self.udp_blocked.lock().map(|set| set.contains(&port)).unwrap_or(false)
+    }
+
+    /// Record an outbound voice UDP packet and sweep for stalled flows. A flow
+    /// with several outbound packets and no reply within [`UDP_STALL_TIMEOUT`]
+    /// is treated as a blocked path: its port is added to the drop list and the
+    /// reason logged, so the application falls back to TCP.
+    fn note_udp_outbound(&self, key: &str, dst_port: u16, now: Instant) {
+        let mut stalled_ports = Vec::new();
+        {
+            let mut flows = match self.udp_flows.lock() {
+                Ok(flows) => flows,
+                Err(_) => return,
+            };
+            if flows.len() >= 256 && !flows.contains_key(key) {
+                if let Some(oldest) = flows.keys().next().cloned() {
+                    flows.remove(&oldest);
+                }
+            }
+            let entry = flows.entry(key.to_string()).or_insert(UdpFlow {
+                first_out: now,
+                last_out: now,
+                outbound_count: 0,
+                responded: false,
+            });
+            entry.last_out = now;
+            entry.outbound_count = entry.outbound_count.saturating_add(1);
+            let timeout = Duration::from_secs(UDP_STALL_TIMEOUT_SECS);
+            let mut remove = Vec::new();
+            for (flow_key, flow) in flows.iter() {
+                if flow.responded || flow.outbound_count < 2 {
+                    continue;
+                }
+                if now.saturating_duration_since(flow.first_out) >= timeout {
+                    if let Some(port) = flow_key.rsplit(':').next().and_then(|p| p.parse::<u16>().ok())
+                    {
+                        stalled_ports.push(port);
+                    }
+                    remove.push(flow_key.clone());
+                }
+            }
+            for flow_key in remove {
+                flows.remove(&flow_key);
+            }
+        }
+        if stalled_ports.is_empty() {
+            return;
+        }
+        {
+            let mut blocked = match self.udp_blocked.lock() {
+                Ok(blocked) => blocked,
+                Err(_) => return,
+            };
+            for port in &stalled_ports {
+                blocked.insert(*port);
+            }
+        }
+        let ports: Vec<String> = stalled_ports.iter().map(|p| p.to_string()).collect();
+        self.logger.warn(format!(
+            "DPI: UDP-порт(ы) {} — нет ответа (блокировка), исходящий UDP дропается, приложение перейдёт на TCP",
+            ports.join(", ")
+        ));
+        let _ = dst_port;
+    }
+
+    /// Mark a voice flow as answered by an inbound reply so it is never blocked.
+    fn note_udp_inbound(&self, key: &str) {
+        if let Ok(mut flows) = self.udp_flows.lock() {
+            if let Some(flow) = flows.get_mut(key) {
+                flow.responded = true;
+            }
+        }
     }
 
     /// Apply a concrete strategy to a TLS ClientHello packet.
@@ -1129,6 +1435,16 @@ const FAKE_REPEATS: usize = 11;
 /// so the server accepts the fake segment and the real ClientHello is lost.
 const BADSEQ_SHIFT: i32 = -0x1000_0000;
 
+/// How many times the same ClientHello sequence number must be retransmitted
+/// before the host is treated as stalled and re-probed. Browsers retransmit at
+/// roughly 1 s, 2 s, 4 s, so two retransmissions (~7 s of silence) is a safe
+/// signal that the server is not answering rather than merely slow.
+const TCP_STALL_RETRANSMISSIONS: u32 = 2;
+
+/// Seconds an outbound voice UDP flow may go without a reply before its port is
+/// treated as blocked and dropped to force a TCP fallback.
+const UDP_STALL_TIMEOUT_SECS: u64 = 4;
+
 /// Clear the `TCPChecksum` bit in a WinDivert address.
 ///
 /// `WINDIVERT_ADDRESS` starts with an 8-byte timestamp followed by a 64-bit
@@ -1156,6 +1472,55 @@ fn packet_flow_port(data: &[u8]) -> Option<u16> {
         _ => return None,
     };
     Some(packet::parse_tcp(data, header_len)?.src_port)
+}
+
+/// The `Outbound` bit of the WinDivert address bitfield.
+///
+/// `WINDIVERT_ADDRESS` starts with an 8-byte timestamp followed by a 64-bit
+/// bitfield laid out (least-significant bit first) as: `Layer:8`, `Event:8`,
+/// `Sniffed:1`, `Outbound:1`, `Loopback:1`, `Impostor:1`, `IPv6:1`,
+/// `IPChecksum:1`, `TCPChecksum:1`, `UDPChecksum:1`. `Outbound` is therefore
+/// bit 17 (the same layout `clear_tcp_checksum_flag` relies on for
+/// `TCPChecksum` at bit 22). Returns `None` for a truncated address.
+fn packet_is_outbound(addr: &[u8]) -> Option<bool> {
+    if addr.len() < 16 {
+        return None;
+    }
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&addr[8..16]);
+    let flags = u64::from_ne_bytes(bytes);
+    Some((flags >> 17) & 1 == 1)
+}
+
+/// Remote (peer) IP and UDP port of a packet: the destination for outbound
+/// packets, the source for inbound ones. Used to pair a voice packet with its
+/// reply when detecting a blocked UDP path.
+fn udp_remote(packet: &Packet, outbound: bool) -> Option<(std::net::IpAddr, u16)> {
+    let version = packet::ip_version(&packet.data)?;
+    let (header_len, protocol) = match version {
+        4 => {
+            let ip = packet::parse_ipv4(&packet.data)?;
+            ((ip.ihl as usize) * 4, ip.protocol)
+        }
+        6 => (40, packet::parse_ipv6(&packet.data)?.next_header),
+        _ => return None,
+    };
+    if protocol != 17 {
+        return None;
+    }
+    let udp = packet::parse_udp(&packet.data, header_len)?;
+    let ip = match version {
+        4 => {
+            let ip = packet::parse_ipv4(&packet.data)?;
+            std::net::IpAddr::from(if outbound { ip.dst } else { ip.src })
+        }
+        _ => {
+            let ip = packet::parse_ipv6(&packet.data)?;
+            std::net::IpAddr::from(if outbound { ip.dst } else { ip.src })
+        }
+    };
+    let port = if outbound { udp.dst_port } else { udp.src_port };
+    Some((ip, port))
 }
 
 /// Base domain used to share a per-host strategy between sibling subdomains
@@ -1515,11 +1880,73 @@ fn auto_probe_candidates() -> Vec<Strategy> {
         // Automatic position inside the SNI host name.
         Strategy::new(StrategyKind::Split),
         Strategy::new(StrategyKind::Disorder),
+        // The zapret YouTube combination with the automatic SNI position, and
+        // md5sig/ts fakes paired with a split or disorder at position 1.
+        position(StrategyKind::FakeBadseqSplit, 0),
+        position(StrategyKind::FakeBadseqDisorder, 0),
+        position(StrategyKind::FakeMd5SigSplit, 1),
+        position(StrategyKind::FakeMd5SigDisorder, 1),
+        position(StrategyKind::FakeTsSplit, 1),
+        position(StrategyKind::FakeTsDisorder, 1),
+        position(StrategyKind::FakeSplit, 1),
+        position(StrategyKind::FakeDisorder, 1),
     ];
     // Low-TTL fakes help when the DPI sits closer than the server, but Google
     // GGC nodes are often close to the ISP and a TTL fake may reach the
     // server, so they are tried last.
     for ttl in [4u8, 5, 6, 8] {
+        candidates.push(Strategy {
+            kind: StrategyKind::Fake,
+            position: 0,
+            ttl,
+        });
+    }
+    candidates
+}
+
+/// Expanded candidate set used when re-probing a host whose connection stalled
+/// (the first pass already exhausted the fast budget and confirmed nothing). It
+/// is a superset of [`auto_probe_candidates`] plus deeper split positions, more
+/// segment-overlap variants and a wider TTL sweep, so a technique the fast pass
+/// never reached gets a chance.
+fn escalated_probe_candidates() -> Vec<Strategy> {
+    let position = |kind: StrategyKind, position: usize| Strategy {
+        kind,
+        position,
+        ttl: 0,
+    };
+    let mut candidates = auto_probe_candidates();
+    candidates.extend([
+        // Deeper split / disorder positions inside the TLS record.
+        position(StrategyKind::FakeBadseqSplit, 3),
+        position(StrategyKind::FakeBadseqSplit, 5),
+        position(StrategyKind::FakeBadseqDisorder, 3),
+        position(StrategyKind::FakeBadseqDisorder, 5),
+        position(StrategyKind::TlsRec, 3),
+        position(StrategyKind::TlsRec, 5),
+        // Segment-overlap variants at other overlap offsets.
+        position(StrategyKind::SeqOvl, 1),
+        position(StrategyKind::SeqOvl, 3),
+        position(StrategyKind::SeqOvlDisorder, 1),
+        position(StrategyKind::SeqOvlDisorder, 3),
+        // Plain split / disorder at deeper positions.
+        position(StrategyKind::Split, 1),
+        position(StrategyKind::Split, 3),
+        position(StrategyKind::Split, 5),
+        position(StrategyKind::Disorder, 1),
+        position(StrategyKind::Disorder, 3),
+        position(StrategyKind::Disorder, 5),
+        // Fake + split / disorder with md5sig and ts fooling at position 1.
+        position(StrategyKind::FakeSplit, 1),
+        position(StrategyKind::FakeDisorder, 1),
+        position(StrategyKind::FakeMd5SigSplit, 1),
+        position(StrategyKind::FakeMd5SigDisorder, 1),
+        position(StrategyKind::FakeTsSplit, 1),
+        position(StrategyKind::FakeTsDisorder, 1),
+    ]);
+    // A wider TTL sweep for the plain fake, covering both very low and higher
+    // TTLs than the base set.
+    for ttl in [2u8, 3, 10, 16] {
         candidates.push(Strategy {
             kind: StrategyKind::Fake,
             position: 0,
@@ -1554,13 +1981,16 @@ struct Detection {
 /// The host is resolved once and the addresses are shared by every candidate
 /// probe: a slow DNS lookup must not delay dozens of threads or eat the fast
 /// budget.
-fn detect_host_strategy(sni: &str, inner: &EngineInner) -> Detection {
+fn detect_host_strategy(sni: &str, inner: &EngineInner, escalate: bool) -> Detection {
     // Worst-case hold: DIRECT_TIMEOUT + FAST_BUDGET ≈ 1.0 s.
     const DIRECT_TIMEOUT: Duration = Duration::from_millis(250);
     const FAST_BUDGET: Duration = Duration::from_millis(750);
     // The background probe keeps listening much longer: throttled Google GGC
-    // nodes may complete the handshake only after a few seconds.
+    // nodes may complete the handshake only after a few seconds. An escalated
+    // re-probe (after a stalled connection) waits even longer because the first
+    // pass already exhausted the fast budget.
     const PROBE_TIMEOUT: Duration = Duration::from_millis(5000);
+    const ESCALATED_PROBE_TIMEOUT: Duration = Duration::from_millis(8000);
     let ports = &inner.probe_ports;
     let addrs = Arc::new(probe::resolve_host(sni));
     if addrs.is_empty() {
@@ -1586,17 +2016,29 @@ fn detect_host_strategy(sni: &str, inner: &EngineInner) -> Detection {
         };
     }
     // Try the strategy that worked for the previous host together with all
-    // other candidates, so the whole search fits into about one second.
+    // other candidates, so the whole search fits into about one second. An
+    // escalated re-probe (after a stalled connection) uses the expanded set and
+    // a longer per-candidate budget.
     let preferred = inner.preferred.lock().ok().and_then(|value| *value);
     let mut candidates = Vec::new();
     if let Some(strategy) = preferred {
         candidates.push(strategy);
     }
-    for candidate in auto_probe_candidates() {
+    let base = if escalate {
+        escalated_probe_candidates()
+    } else {
+        auto_probe_candidates()
+    };
+    for candidate in base {
         if !candidates.contains(&candidate) {
             candidates.push(candidate);
         }
     }
+    let probe_timeout = if escalate {
+        ESCALATED_PROBE_TIMEOUT
+    } else {
+        PROBE_TIMEOUT
+    };
     let candidate_count = candidates.len();
     let (sender, receiver) = std::sync::mpsc::channel();
     for strategy in candidates {
@@ -1607,8 +2049,7 @@ fn detect_host_strategy(sni: &str, inner: &EngineInner) -> Detection {
         let _ = std::thread::Builder::new()
             .name("dpi-probe-candidate".to_string())
             .spawn(move || {
-                if probe::probe_addrs(&host, &addrs, strategy, PROBE_TIMEOUT, &ports).is_success()
-                {
+                if probe::probe_addrs(&host, &addrs, strategy, probe_timeout, &ports).is_success() {
                     let _ = sender.send(strategy);
                 }
             });
@@ -1893,6 +2334,175 @@ mod tests {
     }
 
     #[test]
+    fn filter_captures_inbound_voice_udp_when_auto_block() {
+        let mut dpi = config();
+        dpi.udp_ports = vec![50000, 50001, 50002];
+        dpi.auto_block_stalled_udp = true;
+        let filter = EngineConfig::from(&dpi, Strategy::new(StrategyKind::Fake)).filter();
+        assert!(
+            filter.contains("udp.DstPort >= 50000 and udp.DstPort <= 50002"),
+            "{filter}"
+        );
+        assert!(
+            filter.contains("inbound and udp and udp.SrcPort >= 50000 and udp.SrcPort <= 50002"),
+            "{filter}"
+        );
+    }
+
+    #[test]
+    fn filter_omits_inbound_capture_when_auto_block_disabled() {
+        let mut dpi = config();
+        dpi.udp_ports = vec![50000, 50001];
+        dpi.auto_block_stalled_udp = false;
+        let filter = EngineConfig::from(&dpi, Strategy::new(StrategyKind::Fake)).filter();
+        assert!(!filter.contains("inbound"), "{filter}");
+    }
+
+    #[test]
+    fn packet_is_outbound_reads_direction_bit() {
+        assert_eq!(packet_is_outbound(&addr_with_direction(true)), Some(true));
+        assert_eq!(packet_is_outbound(&addr_with_direction(false)), Some(false));
+        assert_eq!(packet_is_outbound(&[0u8; 8]), None);
+    }
+
+    #[test]
+    fn udp_port_range_clause_forms() {
+        assert_eq!(
+            udp_port_range_clause("udp.DstPort", &[443u16]),
+            "udp.DstPort == 443"
+        );
+        assert_eq!(
+            udp_port_range_clause("udp.DstPort", &[50000u16, 50001, 50002]),
+            "udp.DstPort >= 50000 and udp.DstPort <= 50002"
+        );
+        assert_eq!(
+            udp_port_range_clause("udp.DstPort", &[100u16, 200]),
+            "(udp.DstPort == 100 or udp.DstPort == 200)"
+        );
+    }
+
+    #[test]
+    fn quic_udp_443_is_dropped() {
+        let backend = RecordingBackend::new();
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let engine = Engine::new(
+            EngineConfig::from(&config(), Strategy::new(StrategyKind::Fake)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::clone(&stats),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        engine.inner.process(&Packet {
+            data: udp_packet(52000, 443, b"\x00\x01\x02\x03"),
+            addr: addr_with_direction(true),
+        });
+        assert!(backend.sent_packets().is_empty(), "QUIC must be dropped");
+        assert_eq!(stats.lock().unwrap().quic_blocked, 1);
+    }
+
+    #[test]
+    fn stalled_voice_udp_port_is_blocked_and_dropped() {
+        let backend = RecordingBackend::new();
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let engine = Engine::new(
+            EngineConfig::from(&config(), Strategy::new(StrategyKind::Fake)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::clone(&stats),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        // Two outbound voice packets ten seconds apart with no reply: the flow
+        // is stalled, so port 50001 is marked blocked.
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(10);
+        engine.inner.note_udp_outbound("142.251.157.4:50001", 50001, t0);
+        engine.inner.note_udp_outbound("142.251.157.4:50001", 50001, t1);
+        assert!(engine.inner.is_udp_blocked(50001));
+
+        // A further outbound packet to the blocked port is dropped, not passed.
+        engine.inner.process(&Packet {
+            data: udp_packet(52000, 50001, b"voice"),
+            addr: addr_with_direction(true),
+        });
+        assert!(backend.sent_packets().is_empty(), "blocked voice UDP must be dropped");
+        assert!(stats.lock().unwrap().udp_blocked >= 1);
+    }
+
+    #[test]
+    fn voice_udp_reply_prevents_blocking() {
+        let backend = RecordingBackend::new();
+        let engine = Engine::new(
+            EngineConfig::from(&config(), Strategy::new(StrategyKind::Fake)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(10);
+        engine.inner.note_udp_outbound("142.251.157.4:50001", 50001, t0);
+        // An inbound reply marks the flow answered, so it is never blocked.
+        engine.inner.note_udp_inbound("142.251.157.4:50001");
+        engine.inner.note_udp_outbound("142.251.157.4:50001", 50001, t1);
+        assert!(!engine.inner.is_udp_blocked(50001));
+    }
+
+    #[test]
+    fn tcp_stall_detected_after_retransmissions() {
+        let backend = RecordingBackend::new();
+        let engine = Engine::new(
+            EngineConfig::from(&config(), Strategy::new(StrategyKind::Fake)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        let now = Instant::now();
+        let tcp = packet::Tcp {
+            src_port: 52000,
+            dst_port: 443,
+            seq: 1000,
+            ack: 0,
+            data_offset: 5,
+            flags: packet::Tcp::PSH | packet::Tcp::ACK,
+            window: 65535,
+            checksum: 0,
+        };
+        // First transmission and the first retransmission are not yet a stall.
+        assert!(!engine.inner.note_tcp_stall("rr---sn google", &tcp, now));
+        assert!(!engine.inner.note_tcp_stall("rr---sn google", &tcp, now));
+        // The second retransmission of the same sequence number is.
+        assert!(engine.inner.note_tcp_stall("rr---sn google", &tcp, now));
+        // A different sequence number (new connection) resets the counter.
+        let next = packet::Tcp {
+            seq: 2000,
+            ..tcp
+        };
+        assert!(!engine.inner.note_tcp_stall("rr---sn-google", &next, now));
+    }
+
+    #[test]
+    fn escalated_candidates_superset_of_auto() {
+        let auto = auto_probe_candidates();
+        let escalated = escalated_probe_candidates();
+        for candidate in &auto {
+            assert!(
+                escalated.contains(candidate),
+                "escalated set must contain {candidate:?}"
+            );
+        }
+        assert!(escalated.len() > auto.len());
+    }
+
+    #[test]
     fn null_backend_recv_returns_none() {
         assert!(NullBackend.recv().is_none());
     }
@@ -1970,6 +2580,32 @@ mod tests {
         packet[32] = 0x50;
         packet[33] = (packet::Tcp::PSH | packet::Tcp::ACK) as u8;
         packet[40..].copy_from_slice(payload);
+        packet
+    }
+
+    /// Build a WINDIVERT_ADDRESS byte blob with the Outbound bit (bit 17 of the
+    /// packed flags at offset 8) set or cleared, mirroring what the real
+    /// WinDivert driver reports for the packet direction.
+    fn addr_with_direction(outbound: bool) -> Vec<u8> {
+        let mut addr = vec![0u8; 64];
+        let flags: u64 = if outbound { 1u64 << 17 } else { 0 };
+        addr[8..16].copy_from_slice(&flags.to_ne_bytes());
+        addr
+    }
+
+    /// Build an outbound IPv4/UDP packet from `src_port` to `dst_port`.
+    fn udp_packet(src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0u8; 28 + payload.len()];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&((28 + payload.len()) as u16).to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 17; // UDP
+        packet[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        packet[16..20].copy_from_slice(&[142, 251, 157, 4]);
+        packet[20..22].copy_from_slice(&src_port.to_be_bytes());
+        packet[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        packet[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        packet[28..].copy_from_slice(payload);
         packet
     }
 

@@ -148,6 +148,27 @@ pub fn tcp_payload_offset(ip: &Ipv4, tcp: &Tcp) -> usize {
     (ip.ihl as usize) * 4 + (tcp.data_offset as usize) * 4
 }
 
+/// Parsed UDP header fields we need to recognise voice/video flows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Udp {
+    pub src_port: u16,
+    pub dst_port: u16,
+    /// UDP length (header + payload), network byte order.
+    pub length: u16,
+}
+
+/// Parse a UDP header that starts at `offset` inside the packet.
+pub fn parse_udp(packet: &[u8], offset: usize) -> Option<Udp> {
+    if packet.len() < offset + 8 {
+        return None;
+    }
+    Some(Udp {
+        src_port: u16::from_be_bytes([packet[offset], packet[offset + 1]]),
+        dst_port: u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]),
+        length: u16::from_be_bytes([packet[offset + 4], packet[offset + 5]]),
+    })
+}
+
 /// One's complement 16-bit checksum, as used by IPv4 and TCP.
 pub fn checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;

@@ -293,6 +293,29 @@
 - Tests updated for the new filter format; `cargo test`: 162 passed, 0 failed,
   1 ignored.
 
+## 1.5.7 — stalled-connection and dead-UDP auto-detection, more strategies
+- Feedback on 1.5.6: video still did not load and Discord voice never connected
+  over UDP. Two automatic mechanisms were added so the user does not have to
+  configure anything.
+- TCP stall detection: when a host already has a strategy but the browser keeps
+  retransmitting the same ClientHello (same sequence number) with no server
+  answer — the typical signature of a blocked video host — the host is marked
+  escalated and re-probed with an expanded strategy set, and the held
+  ClientHello is replayed with the new decision. Counted as `stall_reprobes`.
+- Dead-UDP auto-fallback (`auto_block_stalled_udp`, on by default): outbound
+  voice/game UDP flows are tracked; if a flow sends packets but never receives a
+  reply within the stall window, its port is added to a drop list so further
+  outbound UDP is dropped and the application falls back to TCP, where the
+  ClientHello desynchronisation can help. Inbound replies mark a flow alive, so
+  a working UDP path is never touched. Counted as `udp_blocked`.
+- The WinDivert filter now also captures inbound UDP on the voice ports (so
+  replies can be observed) while keeping the previous exact format when
+  `udp_ports` is empty or `auto_block_stalled_udp` is off.
+- `auto_probe_candidates` gained more split/disorder positions and fake
+  combinations; a new `escalated_probe_candidates` superset (deeper positions,
+  more segment-overlap variants, wider TTL sweep) is used for the re-probe.
+- `cargo test`: 171 passed, 0 failed, 1 ignored.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.
