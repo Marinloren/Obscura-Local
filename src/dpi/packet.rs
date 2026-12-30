@@ -276,16 +276,18 @@ pub fn ip_payload_len(packet: &[u8]) -> Option<usize> {
     Some(total - (ip.ihl as usize) * 4)
 }
 
-/// Split an IP packet carrying TCP into IP fragments, so a DPI that does not
-/// reassemble IP fragments never sees the ClientHello SNI. The server
-/// reassembles the fragments into the original TCP segment, so the TLS
-/// transcript is unchanged and the handshake keeps working.
+/// Split an IP packet carrying TCP or UDP into IP fragments, so a DPI that does
+/// not reassemble IP fragments never sees the ClientHello SNI (TCP) or the
+/// DTLS/STUN handshake (UDP). The server reassembles the fragments into the
+/// original transport segment, so the TLS/DTLS transcript is unchanged and the
+/// handshake keeps working.
 ///
 /// `frag_payload` is the number of payload bytes per fragment, rounded down to
 /// a multiple of 8 (fragment offsets count 8-byte units). Returns `None` when
-/// the packet is not IPv4/IPv6+TCP, is too short, or already fits in one
+/// the packet is not IPv4/IPv6+TCP/UDP, is too short, or already fits in one
 /// fragment. The first fragment carries the IP header and the first bytes of
-/// the TCP segment; the rest carry the remaining bytes at the proper offset.
+/// the transport segment; the rest carry the remaining bytes at the proper
+/// offset.
 pub fn ip_fragments(packet: &[u8], frag_payload: usize) -> Option<Vec<Vec<u8>>> {
     match ip_version(packet)? {
         4 => ipv4_fragments(packet, frag_payload),
@@ -296,7 +298,7 @@ pub fn ip_fragments(packet: &[u8], frag_payload: usize) -> Option<Vec<Vec<u8>>> 
 
 fn ipv4_fragments(packet: &[u8], frag_payload: usize) -> Option<Vec<Vec<u8>>> {
     let ip = parse_ipv4(packet)?;
-    if ip.protocol != 6 {
+    if ip.protocol != 6 && ip.protocol != 17 {
         return None;
     }
     let header_len = (ip.ihl as usize) * 4;
@@ -340,7 +342,7 @@ fn ipv4_fragments(packet: &[u8], frag_payload: usize) -> Option<Vec<Vec<u8>>> {
 
 fn ipv6_fragments(packet: &[u8], frag_payload: usize) -> Option<Vec<Vec<u8>>> {
     let ip = parse_ipv6(packet)?;
-    if ip.next_header != 6 || packet.len() < 40 {
+    if (ip.next_header != 6 && ip.next_header != 17) || packet.len() < 40 {
         return None;
     }
     let payload_end = (40 + ip.payload_len as usize).min(packet.len());
@@ -364,8 +366,8 @@ fn ipv6_fragments(packet: &[u8], frag_payload: usize) -> Option<Vec<Vec<u8>>> {
         let payload_len = u16::try_from(8 + chunk.len()).ok()?;
         fragment[4..6].copy_from_slice(&payload_len.to_be_bytes());
         fragment[6] = 44; // Fragment extension header.
-        // Fragment header: next header (TCP), reserved, offset + M flag, id.
-        fragment.push(6);
+        // Fragment header: next header (TCP or UDP), reserved, offset + M flag, id.
+        fragment.push(ip.next_header);
         fragment.push(0);
         let more = if end < payload.len() { 1u16 } else { 0 };
         let frag_offset = u16::try_from(offset / 8).ok()? & 0x1fff;
@@ -533,6 +535,67 @@ mod tests {
             let offset = (offset_m >> 3) as usize * 8;
             assert_eq!(more, index + 1 < fragments.len());
             assert_eq!(offset, index * 32);
+            reassembled.extend_from_slice(&fragment[48..]);
+        }
+        assert_eq!(reassembled, packet[40..]);
+    }
+
+    /// Build a minimal IPv4+UDP packet with a payload.
+    fn build_udp_packet(payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0u8; 28 + payload.len()];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&((28 + payload.len()) as u16).to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 17; // UDP
+        packet[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        packet[16..20].copy_from_slice(&[142, 251, 157, 4]);
+        packet[20..22].copy_from_slice(&50000u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&50001u16.to_be_bytes());
+        packet[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        packet[28..].copy_from_slice(payload);
+        packet
+    }
+
+    #[test]
+    fn ipv4_fragments_support_udp() {
+        // 8-byte UDP header + 40 bytes payload; 16-byte fragments give 3.
+        let payload: Vec<u8> = (0..40u8).collect();
+        let packet = build_udp_packet(&payload);
+        let fragments = ip_fragments(&packet, 16).expect("fragments");
+        assert_eq!(fragments.len(), 3);
+        let mut reassembled = Vec::new();
+        for fragment in &fragments {
+            let ip = parse_ipv4(fragment).expect("ipv4 fragment");
+            assert_eq!(ip.protocol, 17, "UDP protocol must be preserved");
+            let header_len = (ip.ihl as usize) * 4;
+            assert_eq!(checksum(&fragment[..header_len]), 0);
+            reassembled.extend_from_slice(&fragment[header_len..]);
+        }
+        assert_eq!(reassembled, packet[20..]);
+    }
+
+    #[test]
+    fn ipv6_fragments_support_udp() {
+        // IPv6 + UDP: payload_len 8 (UDP header) + 40 payload = 48; 16-byte
+        // fragments give 3, and the fragment header must carry next header 17.
+        let mut packet = vec![0u8; 48 + 40];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&48u16.to_be_bytes());
+        packet[6] = 17; // UDP
+        packet[7] = 64;
+        packet[40..42].copy_from_slice(&50000u16.to_be_bytes());
+        packet[42..44].copy_from_slice(&50001u16.to_be_bytes());
+        packet[44..46].copy_from_slice(&48u16.to_be_bytes());
+        for (i, b) in packet[48..].iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let fragments = ip_fragments(&packet, 16).expect("fragments");
+        assert_eq!(fragments.len(), 3);
+        let mut reassembled = Vec::new();
+        for fragment in &fragments {
+            let ip = parse_ipv6(fragment).expect("ipv6 fragment");
+            assert_eq!(ip.next_header, 44);
+            assert_eq!(fragment[40], 17, "fragment header keeps UDP next header");
             reassembled.extend_from_slice(&fragment[48..]);
         }
         assert_eq!(reassembled, packet[40..]);

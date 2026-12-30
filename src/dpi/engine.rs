@@ -65,6 +65,10 @@ pub struct EngineConfig {
     /// Capture all UDP traffic (both directions) so game and voice flows on any
     /// port are seen and a blocked path can be detected without a port list.
     pub auto_detect_udp: bool,
+    /// Fragment outgoing voice/game UDP (DTLS ClientHello, first packet of a
+    /// flow) into IP fragments so a DPI that does not reassemble IP fragments
+    /// never sees the DTLS handshake.
+    pub udp_ipfrag: bool,
 }
 
 impl EngineConfig {
@@ -81,6 +85,7 @@ impl EngineConfig {
             auto_block_stalled_udp: config.auto_block_stalled_udp,
             game_ports: config.game_ports.clone(),
             auto_detect_udp: config.auto_detect_udp,
+            udp_ipfrag: config.udp_ipfrag,
         }
     }
 
@@ -194,9 +199,10 @@ fn push_run(clause: &mut String, field: &str, start: u16, end: u16) {
 }
 
 /// Whether `port` is a well-known UDP service that must never be tracked or
-/// auto-blocked (DNS, DHCP, NTP, NetBIOS, STUN/mDNS, IPsec/IKE, OpenVPN).
+/// auto-blocked (DNS, DHCP, NTP, NetBIOS, STUN/TURN/mDNS, IPsec/IKE, OpenVPN,
+/// SIP). Google's STUN range 19302-19309 is included as well.
 fn is_well_known_udp_port(port: u16) -> bool {
-    WELL_KNOWN_UDP_PORTS.contains(&port)
+    WELL_KNOWN_UDP_PORTS.contains(&port) || (19302..=19309).contains(&port)
 }
 
 /// Counters shown in the UI and logs.
@@ -958,8 +964,9 @@ impl EngineInner {
         self.spawn_probe(key.to_string(), key.to_string(), true);
     }
 
-    /// Handle a UDP packet. Returns `true` when the packet must be dropped (not
-    /// re-injected): QUIC, or outbound UDP to a port confirmed blocked.
+    /// Handle a UDP packet. Returns `true` when the packet was handled and must
+    /// not be passed as-is: QUIC is dropped, outbound UDP to a blocked endpoint
+    /// is dropped, and a voice/game DTLS handshake may be sent as IP fragments.
     /// Outbound flows are tracked (voice/game ports with a fast threshold, any
     /// other port with a conservative one) and inbound replies mark them
     /// answered, so only genuinely dead paths are blocked.
@@ -968,6 +975,8 @@ impl EngineInner {
         let Some(udp) = packet::parse_udp(&packet.data, header_len) else {
             return false;
         };
+        let payload_offset = header_len + 8;
+        let payload = packet.data.get(payload_offset..).unwrap_or(&[]);
         if outbound {
             // QUIC runs over UDP 443: drop it so browsers fall back to TCP/TLS.
             if self.config.block_quic && udp.dst_port == 443 {
@@ -989,6 +998,32 @@ impl EngineInner {
                         self.bump(|stats| stats.udp_blocked += 1);
                         return true;
                     }
+                    let voice = self.is_tracked_port(udp.dst_port);
+                    let first = !self.udp_flow_seen(&key);
+                    if voice && first {
+                        self.logger.info(format!(
+                            "DPI: UDP поток {} → порт {} ({}, {} байт), жду ответ",
+                            key,
+                            udp.dst_port,
+                            udp_packet_kind(payload),
+                            payload.len()
+                        ));
+                    }
+                    // IP-fragment the DTLS handshake (and the first packet of a
+                    // voice/game flow): a DPI that does not reassemble IP
+                    // fragments never sees it, while the server reassembles the
+                    // original UDP datagram unchanged.
+                    if self.config.udp_ipfrag
+                        && voice
+                        && should_fragment_udp(payload, first)
+                    {
+                        if let Some(fragments) =
+                            packet::ip_fragments(&packet.data, UDP_FRAG_PAYLOAD)
+                        {
+                            self.send_fragments(packet, &fragments);
+                            return true;
+                        }
+                    }
                     self.note_udp_outbound(&key, udp.dst_port, Instant::now());
                     if self.is_udp_blocked(&key) {
                         self.bump(|stats| stats.udp_blocked += 1);
@@ -1002,10 +1037,26 @@ impl EngineInner {
         // never blocked. Works for any tracked flow (voice, game or auto).
         if self.config.auto_block_stalled_udp {
             if let Some((ip, port)) = udp_remote(packet, false) {
-                self.note_udp_inbound(&format!("{ip}:{port}"));
+                let key = format!("{ip}:{port}");
+                if self.note_udp_inbound(&key) && self.is_tracked_port(port) {
+                    self.logger.info(format!(
+                        "DPI: UDP поток {} — получен ответ ({}, {} байт), путь рабочий",
+                        key,
+                        udp_packet_kind(payload),
+                        payload.len()
+                    ));
+                }
             }
         }
         false
+    }
+
+    /// Whether an outbound flow for this endpoint has already been tracked.
+    fn udp_flow_seen(&self, key: &str) -> bool {
+        self.udp_flows
+            .lock()
+            .map(|flows| flows.contains_key(key))
+            .unwrap_or(false)
     }
 
     /// Whether `port` is one of the explicitly configured voice UDP ports.
@@ -1059,17 +1110,6 @@ impl EngineInner {
                 outbound_count: 0,
                 responded: false,
             });
-            // Log the first outbound packet of an explicit voice/game flow so we
-            // can see whether the filter captures Discord/game traffic at all.
-            // Auto-detected ports are only logged when they are blocked, to keep
-            // the log readable.
-            let explicit = self.is_tracked_port(dst_port);
-            if entry.outbound_count == 0 && explicit {
-                self.logger.info(format!(
-                    "DPI: UDP поток {} → порт {} (голос/игра), жду ответ",
-                    key, dst_port
-                ));
-            }
             entry.last_out = now;
             entry.outbound_count = entry.outbound_count.saturating_add(1);
             let mut remove = Vec::new();
@@ -1120,18 +1160,16 @@ impl EngineInner {
     }
 
     /// Mark a flow as answered by an inbound reply so it is never blocked.
-    fn note_udp_inbound(&self, key: &str) {
+    /// Returns `true` when this was the first reply for the flow.
+    fn note_udp_inbound(&self, key: &str) -> bool {
         if let Ok(mut flows) = self.udp_flows.lock() {
             if let Some(flow) = flows.get_mut(key) {
-                if !flow.responded {
-                    self.logger.info(format!(
-                        "DPI: UDP поток {} — получен ответ, путь рабочий",
-                        key
-                    ));
-                }
+                let first = !flow.responded;
                 flow.responded = true;
+                return first;
             }
         }
+        false
     }
 
     /// Apply a concrete strategy to a TLS ClientHello packet.
@@ -1786,6 +1824,37 @@ const PASSIVE_CONFIRM_SECS: u64 = 8;
 /// confirmed strategy clears the timer, so this only throttles repeated stalls
 /// while a re-probe is still running.
 const ESCALATION_COOLDOWN_SECS: u64 = 30;
+
+/// Payload bytes per IP fragment for a voice/game UDP packet. Small fragments
+/// split the DTLS handshake into pieces a DPI without IP reassembly cannot see;
+/// 24 bytes is rounded down to the 8-byte fragment offset unit.
+const UDP_FRAG_PAYLOAD: usize = 24;
+
+/// Classify a UDP payload for diagnostics: DTLS handshake, STUN, RTP or plain
+/// UDP. Used to see how far the Discord voice handshake gets.
+fn udp_packet_kind(payload: &[u8]) -> &'static str {
+    if payload.len() >= 2 && payload[0] == 0x16 && payload[1] == 0xfe {
+        "DTLS"
+    } else if payload.len() >= 2 && payload[1] == 0x01 && (payload[0] == 0x00 || payload[0] == 0x01) {
+        "STUN"
+    } else if payload.len() >= 2 && payload[0] & 0xc0 == 0x80 {
+        "RTP"
+    } else {
+        "UDP"
+    }
+}
+
+/// Whether an outbound voice/game UDP packet should be sent as IP fragments:
+/// every DTLS handshake record (ClientHello, ServerHello, Certificate, ...)
+/// and the first packet of a flow (the STUN/IP-discovery request). Media
+/// packets (RTP/SRTP) are left untouched to keep the overhead low.
+fn should_fragment_udp(payload: &[u8], first_packet: bool) -> bool {
+    if payload.len() < 2 {
+        return false;
+    }
+    let dtls = payload[0] == 0x16 && payload[1] == 0xfe;
+    dtls || first_packet
+}
 
 /// Clear the `TCPChecksum` bit in a WinDivert address.
 ///
@@ -4176,5 +4245,82 @@ mod tests {
             },
         );
         assert!(!engine.inner.is_escalated("rr3---sn-test.googlevideo.com"));
+    }
+
+    #[test]
+    fn udp_packet_kind_classifies_dtls_stun_rtp() {
+        // DTLS 1.2 ClientHello record: content type 22 (handshake), version 0xfe 0xfd.
+        assert_eq!(udp_packet_kind(&[0x16, 0xfe, 0xfd, 0x00]), "DTLS");
+        // STUN Binding Request / Success Response.
+        assert_eq!(udp_packet_kind(&[0x00, 0x01, 0x00, 0x00]), "STUN");
+        assert_eq!(udp_packet_kind(&[0x01, 0x01, 0x00, 0x00]), "STUN");
+        // RTP version 2 (first two bits 10).
+        assert_eq!(udp_packet_kind(&[0x80, 0x60, 0x00, 0x01]), "RTP");
+        assert_eq!(udp_packet_kind(&[0xde, 0xad, 0xbe, 0xef]), "UDP");
+    }
+
+    #[test]
+    fn should_fragment_dtls_and_first_packet_only() {
+        let dtls = [0x16, 0xfe, 0xfd, 0x00];
+        let rtp = [0x80, 0x60, 0x00, 0x01];
+        assert!(should_fragment_udp(&dtls, false));
+        assert!(should_fragment_udp(&rtp, true), "first packet of a flow");
+        assert!(!should_fragment_udp(&rtp, false), "media packet is left alone");
+        assert!(!should_fragment_udp(&[0x16], false), "truncated payload");
+    }
+
+    #[test]
+    fn udp_dtls_client_hello_is_sent_as_ip_fragments() {
+        let backend = RecordingBackend::new();
+        let engine = engine_with(Strategy::new(StrategyKind::FakeBadseqSplit), &backend);
+        // A DTLS ClientHello-like payload (first bytes 0x16 0xfe 0xfd) to the
+        // Discord voice port range: it must be IP-fragmented, not passed as-is.
+        let mut payload = vec![0x16u8, 0xfe, 0xfd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        payload.extend_from_slice(&[0x01u8; 60]);
+        let original = udp_packet(52000, 50001, &payload);
+        engine.inner.process(&Packet {
+            data: original.clone(),
+            addr: addr_with_direction(true),
+        });
+        let sent = backend.sent_packets();
+        assert!(
+            sent.len() >= 2,
+            "the DTLS packet must be split into IP fragments, got {} packets",
+            sent.len()
+        );
+        let mut reassembled = Vec::new();
+        for fragment in &sent {
+            assert_ne!(fragment, &original, "the original packet must not be sent");
+            let ip = packet::parse_ipv4(fragment).expect("ipv4 fragment");
+            assert_eq!(ip.protocol, 17, "UDP protocol is preserved");
+            let header_len = (ip.ihl as usize) * 4;
+            reassembled.extend_from_slice(&fragment[header_len..]);
+        }
+        assert_eq!(reassembled, original[20..], "fragments reassemble to the original");
+    }
+
+    #[test]
+    fn udp_media_packet_after_the_first_is_not_fragmented() {
+        let backend = RecordingBackend::new();
+        let engine = engine_with(Strategy::new(StrategyKind::FakeBadseqSplit), &backend);
+        // The first packet (STUN/IP discovery, 40 bytes) is fragmented.
+        let mut discovery = vec![0x00u8, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42];
+        discovery.extend_from_slice(&[0x11u8; 32]);
+        let discovery = udp_packet(52000, 50002, &discovery);
+        engine.inner.process(&Packet {
+            data: discovery.clone(),
+            addr: addr_with_direction(true),
+        });
+        let after_first = backend.sent_packets().len();
+        assert!(after_first >= 2, "the first flow packet must be fragmented");
+        // A following RTP media packet is passed through untouched.
+        let media = udp_packet(52000, 50002, &[0x80, 0x60, 0x00, 0x01, 0xde, 0xad, 0xbe, 0xef]);
+        engine.inner.process(&Packet {
+            data: media.clone(),
+            addr: addr_with_direction(true),
+        });
+        let sent = backend.sent_packets();
+        assert_eq!(sent.len(), after_first + 1);
+        assert_eq!(sent.last().unwrap(), &media, "media packet passes untouched");
     }
 }

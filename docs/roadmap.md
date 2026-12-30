@@ -370,6 +370,22 @@
   re-probed with the expanded strategy set.
 - `cargo test`: 183 passed, 0 failed, 1 ignored.
 
+## 1.6.1 — Discord voice: UDP IP fragmentation + packet diagnostics
+- Feedback on 1.6.0: Discord voice channels still do not connect.
+- `ip_fragments` now supports UDP as well as TCP (IPv4 and IPv6, preserving
+  the transport protocol in the IPv6 fragment header).
+- New config `udp_ipfrag` (on by default): outgoing voice/game UDP packets are
+  sent as IP fragments for the DTLS handshake (any DTLS record starting with
+  0x16 0xfe) and for the first packet of a flow (STUN/IP discovery). A DPI that
+  does not reassemble IP fragments never sees the DTLS handshake, while the
+  server reassembles the original UDP datagram unchanged. Media packets
+  (RTP/SRTP) are left untouched to keep the overhead low.
+- UDP diagnostics: the first outbound voice/game packet and the first inbound
+  reply are logged with their type (DTLS/STUN/RTP/UDP) and size, so the log
+  shows how far the Discord voice handshake gets.
+- Google STUN range 19302-19309 is treated as well-known and never tracked.
+- `cargo test`: 189 passed, 0 failed, 1 ignored.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.

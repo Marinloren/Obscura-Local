@@ -142,6 +142,11 @@ pub struct DpiConfig {
     /// port are seen and a blocked path can be detected without a port list.
     /// When off, only `udp_ports`/`game_ports` and QUIC are captured.
     pub auto_detect_udp: bool,
+    /// Fragment outgoing voice/game UDP packets (DTLS ClientHello and the first
+    /// packet of a flow) into IP fragments, so a DPI that does not reassemble
+    /// IP fragments never sees the DTLS handshake and lets Discord voice / games
+    /// through. The server reassembles the original UDP datagram unchanged.
+    pub udp_ipfrag: bool,
 }
 
 impl Default for DpiConfig {
@@ -164,6 +169,7 @@ impl Default for DpiConfig {
             // Common game UDP ports; auto_detect_udp covers everything else.
             game_ports: default_game_ports(),
             auto_detect_udp: true,
+            udp_ipfrag: true,
         }
     }
 }
