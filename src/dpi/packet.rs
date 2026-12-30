@@ -380,6 +380,83 @@ fn ipv6_fragments(packet: &[u8], frag_payload: usize) -> Option<Vec<Vec<u8>>> {
     Some(fragments)
 }
 
+/// Build a fake UDP datagram from `packet`: the same IP header and UDP ports,
+/// but the payload is replaced with `payload` (a benign QUIC Initial). Used by
+/// the UDP desync: the fake is sent first so a stateful DPI classifies the flow
+/// as QUIC, while the real server ignores it as an invalid datagram. Lengths
+/// and checksums (IPv4 header and UDP pseudo header) are recalculated.
+pub fn fake_udp_packet(packet: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
+    match ip_version(packet)? {
+        4 => {
+            let ip = parse_ipv4(packet)?;
+            if ip.protocol != 17 {
+                return None;
+            }
+            let header_len = (ip.ihl as usize) * 4;
+            if header_len < 20 || packet.len() < header_len + 8 {
+                return None;
+            }
+            let udp_len = u16::try_from(8 + payload.len()).ok()?;
+            let total = u16::try_from(header_len + 8 + payload.len()).ok()?;
+            let mut fake = Vec::with_capacity(header_len + 8 + payload.len());
+            fake.extend_from_slice(&packet[..header_len]);
+            fake.extend_from_slice(&packet[header_len..header_len + 8]);
+            fake.extend_from_slice(payload);
+            fake[2..4].copy_from_slice(&total.to_be_bytes());
+            fake[header_len + 4..header_len + 6].copy_from_slice(&udp_len.to_be_bytes());
+            fake[header_len + 6] = 0;
+            fake[header_len + 7] = 0;
+            let mut pseudo = Vec::with_capacity(12 + 8 + payload.len());
+            pseudo.extend_from_slice(&ip.src);
+            pseudo.extend_from_slice(&ip.dst);
+            pseudo.push(0);
+            pseudo.push(17);
+            pseudo.extend_from_slice(&udp_len.to_be_bytes());
+            pseudo.extend_from_slice(&fake[header_len..]);
+            let mut sum = checksum(&pseudo);
+            if sum == 0 {
+                // A zero UDP checksum means "no checksum" in IPv4.
+                sum = 0xffff;
+            }
+            fake[header_len + 6..header_len + 8].copy_from_slice(&sum.to_be_bytes());
+            fake[10] = 0;
+            fake[11] = 0;
+            let ip_sum = checksum(&fake[..header_len]);
+            fake[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+            Some(fake)
+        }
+        6 => {
+            let ip = parse_ipv6(packet)?;
+            if ip.next_header != 17 || packet.len() < 48 {
+                return None;
+            }
+            let udp_len = u16::try_from(8 + payload.len()).ok()?;
+            let mut fake = Vec::with_capacity(40 + 8 + payload.len());
+            fake.extend_from_slice(&packet[..40]);
+            fake.extend_from_slice(&packet[40..48]);
+            fake.extend_from_slice(payload);
+            fake[4..6].copy_from_slice(&udp_len.to_be_bytes());
+            fake[44..46].copy_from_slice(&udp_len.to_be_bytes());
+            fake[46] = 0;
+            fake[47] = 0;
+            let mut pseudo = Vec::with_capacity(40 + 8 + payload.len());
+            pseudo.extend_from_slice(&ip.src);
+            pseudo.extend_from_slice(&ip.dst);
+            pseudo.extend_from_slice(&(udp_len as u32).to_be_bytes());
+            pseudo.extend_from_slice(&[0, 0, 0, 17]);
+            pseudo.extend_from_slice(&fake[40..]);
+            let mut sum = checksum(&pseudo);
+            if sum == 0 {
+                // In IPv6 UDP a zero checksum is invalid: use all ones instead.
+                sum = 0xffff;
+            }
+            fake[46..48].copy_from_slice(&sum.to_be_bytes());
+            Some(fake)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,6 +676,72 @@ mod tests {
             reassembled.extend_from_slice(&fragment[48..]);
         }
         assert_eq!(reassembled, packet[40..]);
+    }
+
+    #[test]
+    fn fake_udp_packet_keeps_ports_and_replaces_payload() {
+        let original = build_udp_packet(&[0x16, 0xfe, 0xfd, 0x00, 0x11, 0x22]);
+        let fake_payload = vec![0xc3u8; 1200];
+        let fake = fake_udp_packet(&original, &fake_payload).expect("fake udp packet");
+        let ip = parse_ipv4(&fake).expect("ipv4");
+        assert_eq!(ip.protocol, 17);
+        assert_eq!(ip.total_length as usize, fake.len());
+        assert_eq!(ip.src, [10, 0, 0, 1]);
+        assert_eq!(ip.dst, [142, 251, 157, 4]);
+        assert_eq!(checksum(&fake[..20]), 0, "IPv4 header checksum is valid");
+        let udp = parse_udp(&fake, 20).expect("udp");
+        assert_eq!(udp.src_port, 50000);
+        assert_eq!(udp.dst_port, 50001);
+        assert_eq!(udp.length as usize, 8 + fake_payload.len());
+        assert_eq!(&fake[28..], &fake_payload[..]);
+        // The UDP checksum over the pseudo header must verify.
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&ip.src);
+        pseudo.extend_from_slice(&ip.dst);
+        pseudo.push(0);
+        pseudo.push(17);
+        pseudo.extend_from_slice(&udp.length.to_be_bytes());
+        pseudo.extend_from_slice(&fake[20..]);
+        assert_eq!(checksum(&pseudo), 0, "UDP checksum is valid");
+    }
+
+    #[test]
+    fn fake_udp_packet_supports_ipv6() {
+        let mut original = vec![0u8; 40 + 8 + 16];
+        original[0] = 0x60;
+        original[4..6].copy_from_slice(&24u16.to_be_bytes());
+        original[6] = 17;
+        original[7] = 64;
+        original[8] = 0x20;
+        original[9] = 0x01;
+        original[24] = 0x20;
+        original[25] = 0x01;
+        original[40..42].copy_from_slice(&50000u16.to_be_bytes());
+        original[42..44].copy_from_slice(&50001u16.to_be_bytes());
+        original[44..46].copy_from_slice(&24u16.to_be_bytes());
+        let payload = vec![0xab; 64];
+        let fake = fake_udp_packet(&original, &payload).expect("fake ipv6 udp packet");
+        let ip = parse_ipv6(&fake).expect("ipv6");
+        assert_eq!(ip.next_header, 17);
+        assert_eq!(ip.payload_len as usize, 8 + payload.len());
+        assert_eq!(&fake[48..], &payload[..]);
+        let udp = parse_udp(&fake, 40).expect("udp");
+        assert_eq!(udp.src_port, 50000);
+        assert_eq!(udp.dst_port, 50001);
+        assert_eq!(udp.length as usize, 8 + payload.len());
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&ip.src);
+        pseudo.extend_from_slice(&ip.dst);
+        pseudo.extend_from_slice(&(udp.length as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 17]);
+        pseudo.extend_from_slice(&fake[40..]);
+        assert_eq!(checksum(&pseudo), 0, "IPv6 UDP checksum is valid");
+    }
+
+    #[test]
+    fn fake_udp_packet_refuses_tcp() {
+        let tcp = build_packet(b"hello");
+        assert!(fake_udp_packet(&tcp, &[0u8; 16]).is_none());
     }
 
     /// Build a minimal IPv6+TCP packet with a payload.

@@ -569,6 +569,45 @@ mDNS):
   172.22.239.255:27036 раньше блокировались).
 - `cargo test`: 191 passed, 0 failed, 1 ignored.
 
+## v1.6.3: обход UDP-рукопожатия голоса (fake QUIC Initial)
+
+| Проверка | Результат |
+| --- | --- |
+| `cargo test` | 200 passed, 0 failed (1 живой тест `#[ignore]`) |
+| Fake QUIC Initial перед DTLS/STUN | покрыт тестом `udp_dtls_handshake_gets_fake_quic_initial_first` и `udp_stun_discovery_gets_fake_and_media_does_not` |
+| Игровые данные и RTP без фейков | покрыты тестами `udp_game_payload_gets_no_fakes`, `udp_stun_discovery_gets_fake_and_media_does_not` |
+| Фейки только первые 6 пакетов потока | покрыт тестом `udp_fakes_stop_after_cutoff` |
+| Голосовые потоки не дропаются | покрыт тестом `stalled_voice_udp_port_is_not_dropped` |
+| Порты Cloudflare edge 19294-19344 | покрыт тестом `discord_cloudflare_voice_range_is_tracked` |
+| `packet::fake_udp_packet` (IPv4/IPv6) | покрыт тестами `fake_udp_packet_keeps_ports_and_replaces_payload`, `fake_udp_packet_supports_ipv6`, `fake_udp_packet_refuses_tcp` |
+| Живая проверка голоса Discord и игры | требует запуска от администратора (WinDivert) на сети пользователя |
+
+Что изменено по логу v1.6.2 (голос Discord идёт на Cloudflare edge
+104.29.x.x:19321/19329/19337, автоблокировщик дропал эти потоки):
+
+- Голосовые потоки (`udp_ports`) больше не добавляются в список дропа: у
+  голоса нет TCP-фолбэка, дроп только убивал связь. Зависший голосовой поток
+  один раз пишет предупреждение «UDP не дропаю (у голоса нет TCP-фолбэка),
+  продолжаю попытки обхода» и остаётся на отслеживании до ответа; игровые и
+  автопотоки по-прежнему дропаются для форса TCP-фолбэка.
+- `udp_ports` по умолчанию: 19294-19344 (Cloudflare edge) + 50000-50099.
+  Порт 19302 убран из well-known (он внутри голосового диапазона Cloudflare).
+- Новый UDP-десинк: перед рукопожатием голоса (DTLS ClientHello 0x16 0xfe или
+  STUN 0x00/0x01 0x01) отправляются 6 фейковых QUIC v1 Initial-датаграмм
+  (1200 байт, те же IP-заголовок и UDP-порты, контрольные суммы пересчитаны),
+  затем настоящий пакет без изменений — аналог zapret
+  `--dpi-desync=fake --dpi-desync-repeats=6 --filter-l7=discord,stun`.
+  Stateful DPI классифицирует поток как обычный QUIC и пропускает настоящее
+  рукопожатие; сервер голоса фейк игнорирует. Фейки только для первых 6
+  пакетов потока (`--dpi-desync-cutoff`); медиа (RTP/SRTP) и игровые данные
+  фейков и фрагментов не получают.
+- `udp_fake = true` по умолчанию; `udp_ipfrag` теперь `false` по умолчанию
+  (IP-фрагменты на Cloudflare edge часто режет DDoS-защита) и остаётся
+  запасным вариантом при `udp_fake = false`.
+- Новый `packet::fake_udp_packet` собирает фейк с корректными длинами и
+  контрольными суммами IPv4/IPv6.
+- `cargo test`: 200 passed, 0 failed, 1 ignored.
+
 ## Ограничения прогона
 
 - Windows 10 и Windows 11 не проверялись на отдельных чистых установках;

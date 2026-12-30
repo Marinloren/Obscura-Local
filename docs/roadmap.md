@@ -418,6 +418,37 @@
   Steam LAN discovery 172.22.239.255:27036 were being blocked).
 - `cargo test`: 191 passed, 0 failed, 1 ignored.
 
+## 1.6.3 — UDP voice desync (fake QUIC Initial) and voice flows are never dropped
+- Feedback on 1.6.2: Discord voice and the game voice still did not work; the
+  user pointed at the log line "UDP-поток(ы) 104.29.154.0:19321 — нет ответа
+  (блокировка), исходящий UDP дропается, приложение перейдёт на TCP".
+- The 1.6.2 log shows Discord voice on the Cloudflare edge range
+  (104.29.x.x:19294-19344: 19321, 19329, 19337) and the game voice on 35501.
+  The auto-blocker dropped those endpoints after 2 packets / 4 s with no
+  reply, but voice has no TCP fallback: dropping it only killed voice chat.
+- Voice ports (`udp_ports`) are no longer added to the drop list. A stalled
+  voice flow logs one warning ("UDP не дропаю ... продолжаю попытки обхода")
+  and keeps being tracked until a reply arrives; game/auto ports are still
+  dropped to force a TCP fallback.
+- `udp_ports` defaults now cover 19294-19344 (Cloudflare edge) plus
+  50000-50099. Port 19302 is no longer "well-known" (it lies inside the
+  Cloudflare voice range).
+- New UDP desync: before a voice handshake packet (DTLS ClientHello 0x16 0xfe
+  or STUN 0x00/0x01 0x01) the engine sends 6 fake QUIC v1 Initial datagrams
+  (1200 bytes, same IP header and UDP ports, checksums recalculated) and then
+  the real packet unchanged — zapret's
+  `--dpi-desync=fake --dpi-desync-repeats=6 --filter-l7=discord,stun`.
+  A stateful DPI classifies the flow as ordinary QUIC and lets the real
+  handshake through; the voice server ignores the fake as invalid. Fakes are
+  limited to the first 6 packets of a flow (`--dpi-desync-cutoff`); RTP/SRTP
+  media and game payloads never get fakes or fragments.
+- `udp_fake = true` by default; `udp_ipfrag` is now `false` by default (IP
+  fragments are often dropped by Cloudflare edge DDoS protection) and remains
+  as a fallback when `udp_fake` is off.
+- New `packet::fake_udp_packet` builds the fake with valid IPv4/IPv6 lengths
+  and UDP checksums (IPv4 and IPv6).
+- `cargo test`: 200 passed, 0 failed, 1 ignored.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.

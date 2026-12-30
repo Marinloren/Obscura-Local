@@ -65,6 +65,10 @@ pub struct EngineConfig {
     /// Capture all UDP traffic (both directions) so game and voice flows on any
     /// port are seen and a blocked path can be detected without a port list.
     pub auto_detect_udp: bool,
+    /// Send fake QUIC Initial packets before a voice DTLS/STUN handshake, so a
+    /// stateful DPI classifies the flow as QUIC and lets the real handshake
+    /// through (zapret's `--dpi-desync=fake` for Discord/STUN).
+    pub udp_fake: bool,
     /// Fragment outgoing voice/game UDP (DTLS ClientHello, first packet of a
     /// flow) into IP fragments so a DPI that does not reassemble IP fragments
     /// never sees the DTLS handshake.
@@ -85,6 +89,7 @@ impl EngineConfig {
             auto_block_stalled_udp: config.auto_block_stalled_udp,
             game_ports: config.game_ports.clone(),
             auto_detect_udp: config.auto_detect_udp,
+            udp_fake: config.udp_fake,
             udp_ipfrag: config.udp_ipfrag,
         }
     }
@@ -200,9 +205,11 @@ fn push_run(clause: &mut String, field: &str, start: u16, end: u16) {
 
 /// Whether `port` is a well-known UDP service that must never be tracked or
 /// auto-blocked (DNS, DHCP, NTP, NetBIOS, STUN/TURN/mDNS, IPsec/IKE, OpenVPN,
-/// SIP). Google's STUN range 19302-19309 is included as well.
+/// SIP). Port 19302 is deliberately NOT excluded: it lies inside the Cloudflare
+/// edge range Discord voice uses (19294-19344), and a voice flow on it must be
+/// tracked like any other.
 fn is_well_known_udp_port(port: u16) -> bool {
-    WELL_KNOWN_UDP_PORTS.contains(&port) || (19302..=19309).contains(&port)
+    WELL_KNOWN_UDP_PORTS.contains(&port)
 }
 
 /// Counters shown in the UI and logs.
@@ -261,6 +268,10 @@ struct UdpFlow {
     outbound_count: u32,
     /// True once an inbound reply from the remote was observed.
     responded: bool,
+    /// True once a stalled voice flow was reported. Voice flows are never
+    /// dropped (no TCP fallback), so the warning is logged once and the flow
+    /// keeps being tracked until an inbound reply arrives.
+    warned: bool,
 }
 
 /// Retransmission tracking for a ClientHello whose host already has a strategy.
@@ -1014,25 +1025,42 @@ impl EngineInner {
                             payload.len()
                         ));
                     }
-                    // Register the flow BEFORE any fragmentation: a fragmented
-                    // packet returns early, and if the flow were not recorded
-                    // every following packet would look like the first one and
-                    // be fragmented too.
+                    // Number of this outbound packet in the flow: the fake
+                    // desync is only applied to the first packets, like
+                    // zapret's `--dpi-desync-cutoff`.
+                    let packet_number = self.udp_flow_count(&key) + 1;
+                    // Register the flow BEFORE any desync: a modified packet
+                    // returns early, and if the flow were not recorded every
+                    // following packet would look like the first one and be
+                    // desynced too.
                     self.note_udp_outbound(&key, udp.dst_port, Instant::now());
                     if self.is_udp_blocked(&key) {
                         self.bump(|stats| stats.udp_blocked += 1);
                         return true;
                     }
-                    // IP-fragment the DTLS handshake (and the STUN IP-discovery
-                    // request): a DPI that does not reassemble IP fragments
-                    // never sees it, while the server reassembles the original
-                    // UDP datagram unchanged.
-                    if self.config.udp_ipfrag && should_fragment_udp(payload) {
-                        if let Some(fragments) =
-                            packet::ip_fragments(&packet.data, UDP_FRAG_PAYLOAD)
-                        {
-                            self.send_fragments(packet, &fragments);
+                    // Voice handshake (DTLS ClientHello / STUN IP discovery):
+                    // the TSPU blocks the first packets of a voice flow to the
+                    // Cloudflare edge (104.29.x.x:19294-19344). Two ways around:
+                    //  * fake: a benign QUIC Initial is sent first, so the
+                    //    stateful DPI classifies the flow as QUIC and lets the
+                    //    real handshake through (zapret's Discord fix);
+                    //  * ipfrag: split the handshake into IP fragments a DPI
+                    //    without IP reassembly cannot see.
+                    if is_udp_handshake(payload) {
+                        let faked = self.config.udp_fake
+                            && packet_number <= UDP_FAKE_CUTOFF
+                            && self.send_udp_fakes(packet);
+                        if faked {
+                            self.pass(packet);
                             return true;
+                        }
+                        if self.config.udp_ipfrag {
+                            if let Some(fragments) =
+                                packet::ip_fragments(&packet.data, UDP_FRAG_PAYLOAD)
+                            {
+                                self.send_fragments(packet, &fragments);
+                                return true;
+                            }
                         }
                     }
                 }
@@ -1063,6 +1091,15 @@ impl EngineInner {
             .lock()
             .map(|flows| flows.contains_key(key))
             .unwrap_or(false)
+    }
+
+    /// How many outbound packets were already seen for this flow (0 if new).
+    fn udp_flow_count(&self, key: &str) -> u32 {
+        self.udp_flows
+            .lock()
+            .ok()
+            .and_then(|flows| flows.get(key).map(|flow| flow.outbound_count))
+            .unwrap_or(0)
     }
 
     /// Whether `port` is one of the explicitly configured voice UDP ports.
@@ -1100,6 +1137,7 @@ impl EngineInner {
     /// transient loss on an unknown port is not mistaken for a block.
     fn note_udp_outbound(&self, key: &str, dst_port: u16, now: Instant) {
         let mut stalled_keys = Vec::new();
+        let mut voice_warned = Vec::new();
         {
             let mut flows = match self.udp_flows.lock() {
                 Ok(flows) => flows,
@@ -1122,12 +1160,13 @@ impl EngineInner {
                 last_out: now,
                 outbound_count: 0,
                 responded: false,
+                warned: false,
             });
             entry.last_out = now;
             entry.outbound_count = entry.outbound_count.saturating_add(1);
             let mut remove = Vec::new();
-            for (flow_key, flow) in flows.iter() {
-                if flow.responded {
+            for (flow_key, flow) in flows.iter_mut() {
+                if flow.responded || flow.warned {
                     continue;
                 }
                 let port = flow_key
@@ -1145,22 +1184,33 @@ impl EngineInner {
                     continue;
                 }
                 if now.saturating_duration_since(flow.first_out) >= Duration::from_secs(timeout) {
-                    stalled_keys.push(flow_key.clone());
-                    remove.push(flow_key.clone());
+                    if self.is_voice_port(port) {
+                        // Voice ports have no TCP fallback: never drop them,
+                        // just report once and keep tracking for a reply.
+                        flow.warned = true;
+                        voice_warned.push(flow_key.clone());
+                    } else {
+                        stalled_keys.push(flow_key.clone());
+                        remove.push(flow_key.clone());
+                    }
                 }
             }
             for flow_key in remove {
                 flows.remove(&flow_key);
             }
         }
+        if !voice_warned.is_empty() {
+            self.logger.warn(format!(
+                "DPI: голосовой UDP-поток(ы) {} — нет ответа (блокировка), UDP не дропаю (у голоса нет TCP-фолбэка), продолжаю попытки обхода",
+                voice_warned.join(", ")
+            ));
+        }
         if stalled_keys.is_empty() {
             return;
         }
-        {
-            let mut blocked = match self.udp_blocked.lock() {
-                Ok(blocked) => blocked,
-                Err(_) => return,
-            };
+        // Non-voice flows (games, etc.): drop the dead endpoint so the
+        // application falls back to TCP, where the ClientHello desync works.
+        if let Ok(mut blocked) = self.udp_blocked.lock() {
             for key in &stalled_keys {
                 blocked.insert(key.clone());
             }
@@ -1701,6 +1751,36 @@ impl EngineInner {
         self.bump(|stats| stats.packets_modified += 1);
     }
 
+    /// Send fake QUIC Initial packets before a real voice handshake packet
+    /// (zapret's `--dpi-desync=fake --dpi-desync-repeats=6`): the fake keeps
+    /// the flow's IP header and UDP ports but carries a benign QUIC payload,
+    /// so a stateful DPI classifies the flow as QUIC and lets the real
+    /// DTLS/STUN handshake through. The voice server ignores the fake. Checksum
+    /// flags are cleared: the packet is injected exactly as built (checksums
+    /// already recalculated). Returns `true` when the fakes were injected.
+    fn send_udp_fakes(&self, packet: &Packet) -> bool {
+        let Some(fake) = packet::fake_udp_packet(&packet.data, &quic_initial_fake()) else {
+            self.bump(|stats| stats.errors += 1);
+            return false;
+        };
+        let mut addr = packet.addr.clone();
+        clear_checksum_flags(&mut addr);
+        for _ in 0..UDP_FAKE_REPEATS {
+            if self
+                .backend
+                .send(&Packet {
+                    data: fake.clone(),
+                    addr: addr.clone(),
+                })
+                .is_err()
+            {
+                self.bump(|stats| stats.errors += 1);
+                return false;
+            }
+        }
+        true
+    }
+
     /// Send IP fragments built from the original packet. The IPv4 header
     /// checksum is already recalculated per fragment (IPv6 has none), so the
     /// WinDivert checksum flags are cleared: the driver must inject each
@@ -1820,11 +1900,12 @@ const UDP_AUTO_MIN_PACKETS: u32 = 4;
 /// Well-known UDP service ports that are never tracked or auto-blocked: DNS,
 /// DHCP, NTP, NetBIOS, STUN/TURN, mDNS, IPsec/IKE, OpenVPN and SIP. Dropping
 /// these would break unrelated system services, and "no reply" is normal for
-/// some of them. Google's STUN (19302) and standard STUN/TURN ports are
-/// included because games and WebRTC depend on them.
+/// some of them. Standard STUN/TURN ports are included because games and
+/// WebRTC depend on them; 19302 is NOT here because it belongs to the Discord
+/// voice range on Cloudflare edge (19294-19344).
 const WELL_KNOWN_UDP_PORTS: &[u16] = &[
     53, 67, 68, 123, 137, 138, 139, 500, 1701, 1900, 3478, 3479, 4500, 5060, 5061, 5349, 5353,
-    1194, 19302,
+    1194,
 ];
 
 /// Seconds a strategy applied to real traffic must keep the connection stable
@@ -1842,6 +1923,21 @@ const ESCALATION_COOLDOWN_SECS: u64 = 30;
 /// split the DTLS handshake into pieces a DPI without IP reassembly cannot see;
 /// 24 bytes is rounded down to the 8-byte fragment offset unit.
 const UDP_FRAG_PAYLOAD: usize = 24;
+
+/// Number of fake UDP packets sent before a real voice handshake packet.
+/// zapret's Discord fix uses `--dpi-desync=fake --dpi-desync-repeats=6`: the
+/// DPI must see the fake (a benign QUIC Initial) before the DTLS/STUN
+/// handshake arrives, so the flow is classified as QUIC and not blocked.
+const UDP_FAKE_REPEATS: usize = 6;
+
+/// How many outbound packets of a flow still get the fake. zapret limits the
+/// desync to the first packets (`--dpi-desync-cutoff=n4`): after the flow is
+/// classified, the rest of the voice session (SRTP media) goes untouched.
+const UDP_FAKE_CUTOFF: u32 = 6;
+
+/// Size of the fake QUIC Initial datagram: the RFC 9000 minimum Initial size,
+/// so it looks like a real browser QUIC handshake to a stateful DPI.
+const UDP_FAKE_SIZE: usize = 1200;
 
 /// Maximum number of tracked UDP flows. Steam and games can open hundreds of
 /// short flows at once (relay probing), so the table is sized for that and the
@@ -1872,18 +1968,54 @@ fn udp_packet_kind(payload: &[u8]) -> &'static str {
     }
 }
 
-/// Whether an outbound voice/game UDP packet should be sent as IP fragments:
+/// Whether an outbound UDP packet is a voice handshake that needs the desync:
 /// only the DTLS handshake records (content type 0x16, version 0xfe) and the
 /// STUN binding requests Discord uses for IP discovery. Game payloads and
-/// media (RTP/SRTP) are left untouched: splitting a 1300-byte game datagram
-/// into ~55 IP fragments would add latency and loss for no benefit.
-fn should_fragment_udp(payload: &[u8]) -> bool {
+/// media (RTP/SRTP) are left untouched: a 1300-byte game datagram must not be
+/// split into ~55 IP fragments or get fake packets before it.
+fn is_udp_handshake(payload: &[u8]) -> bool {
     if payload.len() < 2 {
         return false;
     }
     let dtls = payload[0] == 0x16 && payload[1] == 0xfe;
     let stun = (payload[0] == 0x00 || payload[0] == 0x01) && payload[1] == 0x01;
     dtls || stun
+}
+
+/// A QUIC v1 Initial-looking datagram used as the fake payload for the UDP
+/// desync. A stateful DPI (TSPU) classifies the flow by its first packet: the
+/// fake looks like an ordinary browser QUIC handshake (not a blocked service),
+/// so the DPI stops watching and the real DTLS/STUN handshake passes. The
+/// voice server ignores the fake as an invalid datagram. The ciphertext is
+/// pseudo-random (never decrypts), only the long header is well-formed.
+fn quic_initial_fake() -> Vec<u8> {
+    let mut packet = vec![0u8; UDP_FAKE_SIZE];
+    packet[0] = 0xc3; // long header, fixed bit, Initial, 4-byte packet number
+    packet[1..5].copy_from_slice(&[0x00, 0x00, 0x00, 0x01]); // QUIC v1
+    packet[5] = 8; // DCID length
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let mut state = seed;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as u8
+    };
+    for byte in &mut packet[6..14] {
+        *byte = next();
+    }
+    packet[14] = 0; // SCID length
+    packet[15] = 0; // token length
+    // Length: 2-byte varint covering packet number + encrypted payload.
+    let rest = (UDP_FAKE_SIZE - 18) as u16;
+    packet[16..18].copy_from_slice(&(0x4000u16 | rest).to_be_bytes());
+    for byte in &mut packet[18..] {
+        *byte = next();
+    }
+    packet
 }
 
 /// Clear the `TCPChecksum` bit in a WinDivert address.
@@ -2918,7 +3050,7 @@ mod tests {
     }
 
     #[test]
-    fn stalled_voice_udp_port_is_blocked_and_dropped() {
+    fn stalled_voice_udp_port_is_not_dropped() {
         let backend = RecordingBackend::new();
         let stats = Arc::new(Mutex::new(Stats::default()));
         let engine = Engine::new(
@@ -2931,20 +3063,26 @@ mod tests {
             probe::new_probe_ports(),
         );
         // Two outbound voice packets ten seconds apart with no reply: the flow
-        // is stalled, so port 50001 is marked blocked.
+        // is stalled, but voice ports have no TCP fallback, so the endpoint
+        // must NOT be blocked: dropping it would kill the voice chat for good.
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_secs(10);
-        engine.inner.note_udp_outbound("142.251.157.4:50001", 50001, t0);
-        engine.inner.note_udp_outbound("142.251.157.4:50001", 50001, t1);
-        assert!(engine.inner.is_udp_blocked("142.251.157.4:50001"));
+        engine
+            .inner
+            .note_udp_outbound("104.29.154.0:19321", 19321, t0);
+        engine
+            .inner
+            .note_udp_outbound("104.29.154.0:19321", 19321, t1);
+        assert!(!engine.inner.is_udp_blocked("104.29.154.0:19321"));
 
-        // A further outbound packet to the blocked endpoint is dropped, not passed.
+        // A further outbound packet to the stalled voice endpoint is still sent.
+        let packet = udp_packet(52000, 19321, &[0x80, 0x60, 0x00, 0x01, 0xde, 0xad]);
         engine.inner.process(&Packet {
-            data: udp_packet(52000, 50001, b"voice"),
+            data: packet.clone(),
             addr: addr_with_direction(true),
         });
-        assert!(backend.sent_packets().is_empty(), "blocked voice UDP must be dropped");
-        assert!(stats.lock().unwrap().udp_blocked >= 1);
+        assert_eq!(backend.sent_packets(), vec![packet]);
+        assert_eq!(stats.lock().unwrap().udp_blocked, 0);
     }
 
     #[test]
@@ -3010,16 +3148,16 @@ mod tests {
         );
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_secs(10);
-        // One server on port 19340 answers, another on the same port is dead.
-        engine.inner.note_udp_outbound("198.51.100.10:19340", 19340, t0);
-        engine.inner.note_udp_inbound("198.51.100.10:19340");
-        engine.inner.note_udp_outbound("203.0.113.20:19340", 19340, t0);
-        engine.inner.note_udp_outbound("203.0.113.20:19340", 19340, t1);
-        engine.inner.note_udp_outbound("203.0.113.20:19340", 19340, t1);
-        engine.inner.note_udp_outbound("203.0.113.20:19340", 19340, t1);
-        engine.inner.note_udp_outbound("203.0.113.20:19340", 19340, t1);
-        assert!(engine.inner.is_udp_blocked("203.0.113.20:19340"));
-        assert!(!engine.inner.is_udp_blocked("198.51.100.10:19340"));
+        // One game server on port 27015 answers, another on the same port is dead.
+        engine.inner.note_udp_outbound("198.51.100.10:27015", 27015, t0);
+        engine.inner.note_udp_inbound("198.51.100.10:27015");
+        engine.inner.note_udp_outbound("203.0.113.20:27015", 27015, t0);
+        engine.inner.note_udp_outbound("203.0.113.20:27015", 27015, t1);
+        engine.inner.note_udp_outbound("203.0.113.20:27015", 27015, t1);
+        engine.inner.note_udp_outbound("203.0.113.20:27015", 27015, t1);
+        engine.inner.note_udp_outbound("203.0.113.20:27015", 27015, t1);
+        assert!(engine.inner.is_udp_blocked("203.0.113.20:27015"));
+        assert!(!engine.inner.is_udp_blocked("198.51.100.10:27015"));
     }
 
     #[test]
@@ -3057,15 +3195,30 @@ mod tests {
             Logger::new(16),
             probe::new_probe_ports(),
         );
-        // Google STUN (19302) must never be tracked or auto-blocked: games and
-        // WebRTC depend on it.
+        // Standard STUN/TURN (3478) must never be tracked or auto-blocked:
+        // games and WebRTC depend on it.
         let packet = Packet {
-            data: udp_packet(52000, 19302, b"\x00\x01\x00\x00"),
+            data: udp_packet(52000, 3478, b"\x00\x01\x00\x00"),
             addr: addr_with_direction(true),
         };
         assert!(!engine.inner.handle_udp(&packet, 20));
         assert!(engine.inner.udp_flows.lock().unwrap().is_empty());
-        assert!(!engine.inner.is_udp_blocked("142.251.157.4:19302"));
+        assert!(!engine.inner.is_udp_blocked("142.251.157.4:3478"));
+    }
+
+    #[test]
+    fn discord_cloudflare_voice_range_is_tracked() {
+        let backend = RecordingBackend::new();
+        let engine = engine_with(Strategy::new(StrategyKind::FakeBadseqSplit), &backend);
+        // 19302 lies inside the Cloudflare edge range Discord voice uses
+        // (19294-19344): it must be a tracked voice port, not "well-known".
+        for port in [19294, 19302, 19321, 19344] {
+            assert!(engine.inner.is_voice_port(port), "{port} must be a voice port");
+            assert!(!is_well_known_udp_port(port), "{port} must not be well-known");
+        }
+        assert!(!engine.inner.is_voice_port(19293));
+        assert!(!engine.inner.is_voice_port(19345));
+        assert!(is_well_known_udp_port(3478));
     }
 
     #[test]
@@ -3208,6 +3361,27 @@ mod tests {
     fn engine_with(strategy: Strategy, backend: &Arc<RecordingBackend>) -> Engine {
         Engine::new(
             EngineConfig::from(&config(), strategy),
+            Arc::clone(backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        )
+    }
+
+    /// Create an engine in manual mode with explicit UDP desync settings.
+    fn engine_with_udp(
+        strategy: Strategy,
+        backend: &Arc<RecordingBackend>,
+        udp_fake: bool,
+        udp_ipfrag: bool,
+    ) -> Engine {
+        let mut dpi = config();
+        dpi.udp_fake = udp_fake;
+        dpi.udp_ipfrag = udp_ipfrag;
+        Engine::new(
+            EngineConfig::from(&dpi, strategy),
             Arc::clone(backend) as Arc<dyn Backend>,
             Arc::new(Mutex::new(Stats::default())),
             Arc::new(AtomicBool::new(false)),
@@ -4290,15 +4464,31 @@ mod tests {
     }
 
     #[test]
-    fn should_fragment_dtls_and_stun_only() {
+    fn udp_handshake_is_dtls_or_stun_only() {
         let dtls = [0x16, 0xfe, 0xfd, 0x00];
         let stun = [0x00, 0x01, 0x00, 0x00];
         let rtp = [0x80, 0x60, 0x00, 0x01];
-        assert!(should_fragment_udp(&dtls), "DTLS handshake");
-        assert!(should_fragment_udp(&stun), "STUN IP discovery");
-        assert!(!should_fragment_udp(&rtp), "media packet is left alone");
-        assert!(!should_fragment_udp(&[0x16]), "truncated payload");
-        assert!(!should_fragment_udp(&[0x55; 1300]), "game payload is left alone");
+        assert!(is_udp_handshake(&dtls), "DTLS handshake");
+        assert!(is_udp_handshake(&stun), "STUN IP discovery");
+        assert!(!is_udp_handshake(&rtp), "media packet is left alone");
+        assert!(!is_udp_handshake(&[0x16]), "truncated payload");
+        assert!(!is_udp_handshake(&[0x55; 1300]), "game payload is left alone");
+    }
+
+    #[test]
+    fn quic_initial_fake_is_a_well_formed_initial() {
+        let fake = quic_initial_fake();
+        assert_eq!(fake.len(), UDP_FAKE_SIZE);
+        // Long header (0xc0 mask), Initial type (0x30), fixed bit.
+        assert_eq!(fake[0] & 0xf0, 0xc0, "long header + fixed bit");
+        assert_eq!(fake[0] & 0x30, 0x00, "Initial packet type");
+        assert_eq!(&fake[1..5], &[0x00, 0x00, 0x00, 0x01], "QUIC v1");
+        assert_eq!(fake[5], 8, "8-byte DCID");
+        assert_eq!(fake[14], 0, "empty SCID");
+        assert_eq!(fake[15], 0, "empty token");
+        // 2-byte varint length covers packet number + payload up to the end.
+        let length = u16::from_be_bytes([fake[16], fake[17]]) & 0x3fff;
+        assert_eq!(length as usize, fake.len() - 18);
     }
 
     #[test]
@@ -4350,7 +4540,12 @@ mod tests {
     #[test]
     fn udp_dtls_client_hello_is_sent_as_ip_fragments() {
         let backend = RecordingBackend::new();
-        let engine = engine_with(Strategy::new(StrategyKind::FakeBadseqSplit), &backend);
+        let engine = engine_with_udp(
+            Strategy::new(StrategyKind::FakeBadseqSplit),
+            &backend,
+            false,
+            true,
+        );
         // A DTLS ClientHello-like payload (first bytes 0x16 0xfe 0xfd) to the
         // Discord voice port range: it must be IP-fragmented, not passed as-is.
         let mut payload = vec![0x16u8, 0xfe, 0xfd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
@@ -4380,7 +4575,12 @@ mod tests {
     #[test]
     fn udp_media_packet_after_the_first_is_not_fragmented() {
         let backend = RecordingBackend::new();
-        let engine = engine_with(Strategy::new(StrategyKind::FakeBadseqSplit), &backend);
+        let engine = engine_with_udp(
+            Strategy::new(StrategyKind::FakeBadseqSplit),
+            &backend,
+            false,
+            true,
+        );
         // The first packet (STUN/IP discovery, 40 bytes) is fragmented.
         let mut discovery = vec![0x00u8, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42];
         discovery.extend_from_slice(&[0x11u8; 32]);
@@ -4400,5 +4600,151 @@ mod tests {
         let sent = backend.sent_packets();
         assert_eq!(sent.len(), after_first + 1);
         assert_eq!(sent.last().unwrap(), &media, "media packet passes untouched");
+    }
+
+    #[test]
+    fn udp_dtls_handshake_gets_fake_quic_initial_first() {
+        let backend = RecordingBackend::new();
+        let engine = engine_with_udp(
+            Strategy::new(StrategyKind::FakeBadseqSplit),
+            &backend,
+            true,
+            false,
+        );
+        // A DTLS ClientHello to the Cloudflare edge voice range (19321): the
+        // engine must send UDP_FAKE_REPEATS fake QUIC Initial datagrams with
+        // the same IP header and UDP ports, then the real DTLS packet.
+        let mut payload = vec![0x16u8, 0xfe, 0xfd, 0x00, 0x00, 0x00, 0x00, 0x00];
+        payload.extend_from_slice(&[0x01u8; 60]);
+        let original = udp_packet(52000, 19321, &payload);
+        engine.inner.process(&Packet {
+            data: original.clone(),
+            addr: addr_with_direction(true),
+        });
+        let entries = backend.sent.lock().unwrap().clone();
+        assert_eq!(
+            entries.len(),
+            UDP_FAKE_REPEATS + 1,
+            "fakes then the real handshake"
+        );
+        for (fake, addr) in &entries[..UDP_FAKE_REPEATS] {
+            assert_ne!(fake, &original, "the fake must not be the original");
+            let ip = packet::parse_ipv4(fake).expect("fake is IPv4");
+            assert_eq!(ip.protocol, 17, "fake stays UDP");
+            assert_eq!(ip.total_length as usize, fake.len());
+            let header_len = (ip.ihl as usize) * 4;
+            let udp = packet::parse_udp(fake, header_len).expect("fake has UDP header");
+            assert_eq!(udp.src_port, 52000, "fake keeps the source port");
+            assert_eq!(udp.dst_port, 19321, "fake keeps the destination port");
+            let fake_payload = &fake[header_len + 8..];
+            assert_eq!(fake_payload.len(), UDP_FAKE_SIZE);
+            assert_eq!(fake_payload[0] & 0xf0, 0xc0, "fake is a QUIC long header");
+            assert_eq!(fake_payload[0] & 0x30, 0x00, "fake is a QUIC Initial");
+            assert_eq!(&fake_payload[1..5], &[0x00, 0x00, 0x00, 0x01], "QUIC v1");
+            // Checksum flags are cleared so WinDivert injects the fake as built.
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&addr[8..16]);
+            let flags = u64::from_ne_bytes(bytes);
+            assert_eq!(flags & ((1u64 << 21) | (1u64 << 22) | (1u64 << 23)), 0);
+        }
+        assert_eq!(
+            entries.last().unwrap().0,
+            original,
+            "the real DTLS handshake is sent last, unchanged"
+        );
+    }
+
+    #[test]
+    fn udp_stun_discovery_gets_fake_and_media_does_not() {
+        let backend = RecordingBackend::new();
+        let engine = engine_with_udp(
+            Strategy::new(StrategyKind::FakeBadseqSplit),
+            &backend,
+            true,
+            false,
+        );
+        // STUN IP-discovery request on 50002: gets fakes.
+        let mut discovery = vec![0x00u8, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42];
+        discovery.extend_from_slice(&[0x11u8; 32]);
+        let discovery = udp_packet(52000, 50002, &discovery);
+        engine.inner.process(&Packet {
+            data: discovery.clone(),
+            addr: addr_with_direction(true),
+        });
+        assert_eq!(
+            backend.sent_packets().len(),
+            UDP_FAKE_REPEATS + 1,
+            "STUN discovery gets fakes"
+        );
+        // Following RTP media packets must NOT get fakes: they go untouched.
+        for _ in 0..3 {
+            let media = udp_packet(52000, 50002, &[0x80, 0x60, 0x00, 0x01, 0xde, 0xad]);
+            engine.inner.process(&Packet {
+                data: media.clone(),
+                addr: addr_with_direction(true),
+            });
+        }
+        let sent = backend.sent_packets();
+        assert_eq!(
+            sent.len(),
+            UDP_FAKE_REPEATS + 1 + 3,
+            "RTP media passes without fakes"
+        );
+    }
+
+    #[test]
+    fn udp_game_payload_gets_no_fakes() {
+        let backend = RecordingBackend::new();
+        let engine = engine_with_udp(
+            Strategy::new(StrategyKind::FakeBadseqSplit),
+            &backend,
+            true,
+            false,
+        );
+        // A 1300-byte game datagram (not DTLS/STUN): no fake, no fragments.
+        let payload = vec![0x55u8; 1300];
+        let packet = udp_packet(52000, 27016, &payload);
+        engine.inner.process(&Packet {
+            data: packet.clone(),
+            addr: addr_with_direction(true),
+        });
+        let sent = backend.sent_packets();
+        assert_eq!(sent.len(), 1, "game payload must be sent as-is");
+        assert_eq!(sent[0], packet);
+    }
+
+    #[test]
+    fn udp_fakes_stop_after_cutoff() {
+        let backend = RecordingBackend::new();
+        let engine = engine_with_udp(
+            Strategy::new(StrategyKind::FakeBadseqSplit),
+            &backend,
+            true,
+            false,
+        );
+        // Every handshake packet of the first UDP_FAKE_CUTOFF packets gets the
+        // fakes (like zapret's --dpi-desync-cutoff=n4), then the flow is
+        // considered classified and packets go through without fakes.
+        let mut payload = vec![0x16u8, 0xfe, 0xfd, 0x00];
+        payload.extend_from_slice(&[0x01u8; 60]);
+        let total = UDP_FAKE_CUTOFF as usize + 1;
+        for _ in 0..total {
+            let packet = udp_packet(52000, 19321, &payload);
+            engine.inner.process(&Packet {
+                data: packet,
+                addr: addr_with_direction(true),
+            });
+        }
+        let sent = backend.sent_packets();
+        assert_eq!(
+            sent.len(),
+            UDP_FAKE_CUTOFF as usize * (UDP_FAKE_REPEATS + 1) + 1,
+            "fakes only for the first UDP_FAKE_CUTOFF packets"
+        );
+        assert_eq!(
+            sent.last().unwrap().len(),
+            28 + payload.len(),
+            "the last packet is the real handshake without fakes"
+        );
     }
 }

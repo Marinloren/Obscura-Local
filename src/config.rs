@@ -126,7 +126,9 @@ pub struct DpiConfig {
     /// ClientHello desynchronisation works.
     pub block_quic: bool,
     /// UDP destination ports to intercept for voice/video apps (Discord, etc.).
-    /// Empty means no extra UDP ports beyond QUIC blocking.
+    /// Defaults cover the Cloudflare edge range Discord voice uses
+    /// (19294-19344) and the older range (50000-50099). Empty means no extra
+    /// UDP ports beyond QUIC blocking.
     pub udp_ports: Vec<u16>,
     /// Automatically detect a blocked UDP path (voice/game traffic sent with no
     /// reply) and drop further outbound UDP to it, forcing the application to
@@ -142,10 +144,19 @@ pub struct DpiConfig {
     /// port are seen and a blocked path can be detected without a port list.
     /// When off, only `udp_ports`/`game_ports` and QUIC are captured.
     pub auto_detect_udp: bool,
-    /// Fragment outgoing voice/game UDP packets (DTLS ClientHello and the first
-    /// packet of a flow) into IP fragments, so a DPI that does not reassemble
-    /// IP fragments never sees the DTLS handshake and lets Discord voice / games
-    /// through. The server reassembles the original UDP datagram unchanged.
+    /// Send fake QUIC Initial packets before the voice DTLS/STUN handshake, so
+    /// a stateful DPI (TSPU) classifies the voice flow as ordinary QUIC and
+    /// lets the real handshake through. This is the zapret Discord fix
+    /// (`--dpi-desync=fake --dpi-desync-repeats=6 --filter-l7=discord,stun`):
+    /// only recognised handshake packets get fakes, media (RTP/SRTP) and game
+    /// payloads go untouched. Works for Discord voice and any DTLS/STUN voice.
+    pub udp_fake: bool,
+    /// Fragment outgoing voice UDP handshake packets (DTLS ClientHello and the
+    /// STUN IP-discovery request) into IP fragments, so a DPI that does not
+    /// reassemble IP fragments never sees the handshake. The server reassembles
+    /// the original UDP datagram unchanged. Used when `udp_fake` is off: on
+    /// Cloudflare edge (Discord voice) IP fragments are often dropped by DDoS
+    /// protection, so the fake is the primary technique.
     pub udp_ipfrag: bool,
 }
 
@@ -163,13 +174,15 @@ impl Default for DpiConfig {
             probe_timeout_ms: 8000,
             check_interval_seconds: 30,
             block_quic: true,
-            // Discord voice uses UDP 50000-50099; intercept that whole range.
-            udp_ports: (50000..=50099).collect(),
+            // Discord voice: 19294-19344 (Cloudflare edge, 104.29.x.x) and
+            // 50000-50099 (older range). Intercept both.
+            udp_ports: (19294..=19344).chain(50000..=50099).collect(),
             auto_block_stalled_udp: true,
             // Common game UDP ports; auto_detect_udp covers everything else.
             game_ports: default_game_ports(),
             auto_detect_udp: true,
-            udp_ipfrag: true,
+            udp_fake: true,
+            udp_ipfrag: false,
         }
     }
 }
