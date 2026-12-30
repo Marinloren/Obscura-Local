@@ -348,6 +348,28 @@
   fresh `dist/obscura-local-1.5.9-windows-x64` folder and zip archive.
 - `cargo test`: 175 passed, 0 failed, 1 ignored.
 
+## 1.6.0 — new techniques (IP fragmentation), endpoint UDP blocking, escalation fix
+- Feedback on 1.5.9: Discord, games and some sites still did not go through;
+  either too few strategies or the wrong mechanism.
+- New technique `ipfrag` (IPv4 and IPv6): the ClientHello packet is split into
+  IP fragments, so a DPI that does not reassemble IP fragments never sees the
+  SNI, while the server reassembles the original TCP segment (TLS transcript
+  unchanged). Fragment sizes 24/16/32 in the fast set, 8/48/64 in the escalated
+  set. The IPv4 header checksum is recalculated per fragment and the WinDivert
+  checksum flags are cleared so the fragments are injected as built.
+- New combinations: `fake-ttl-split`/`fake-ttl-disorder` (low-TTL fake followed
+  by a split/disorder) and `fake-badseq-tlsrec` (badseq fake + two TLS
+  records).
+- UDP blocked-path detection is now per remote endpoint (`ip:port`) instead of
+  per port: one dead server on a port (e.g. an unreachable game/STUN server)
+  no longer drops every flow on that port. Google STUN (19302), STUN/TURN
+  (3478/3479/5349) and SIP (5060/5061) are added to the well-known ports that
+  are never tracked or blocked.
+- Escalation is no longer permanent: a confirmed strategy clears the
+  escalation state and a 30 s cooldown allows a host that stalls again to be
+  re-probed with the expanded strategy set.
+- `cargo test`: 183 passed, 0 failed, 1 ignored.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.

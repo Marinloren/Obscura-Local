@@ -276,6 +276,108 @@ pub fn ip_payload_len(packet: &[u8]) -> Option<usize> {
     Some(total - (ip.ihl as usize) * 4)
 }
 
+/// Split an IP packet carrying TCP into IP fragments, so a DPI that does not
+/// reassemble IP fragments never sees the ClientHello SNI. The server
+/// reassembles the fragments into the original TCP segment, so the TLS
+/// transcript is unchanged and the handshake keeps working.
+///
+/// `frag_payload` is the number of payload bytes per fragment, rounded down to
+/// a multiple of 8 (fragment offsets count 8-byte units). Returns `None` when
+/// the packet is not IPv4/IPv6+TCP, is too short, or already fits in one
+/// fragment. The first fragment carries the IP header and the first bytes of
+/// the TCP segment; the rest carry the remaining bytes at the proper offset.
+pub fn ip_fragments(packet: &[u8], frag_payload: usize) -> Option<Vec<Vec<u8>>> {
+    match ip_version(packet)? {
+        4 => ipv4_fragments(packet, frag_payload),
+        6 => ipv6_fragments(packet, frag_payload),
+        _ => None,
+    }
+}
+
+fn ipv4_fragments(packet: &[u8], frag_payload: usize) -> Option<Vec<Vec<u8>>> {
+    let ip = parse_ipv4(packet)?;
+    if ip.protocol != 6 {
+        return None;
+    }
+    let header_len = (ip.ihl as usize) * 4;
+    if header_len < 20 || header_len > packet.len() {
+        return None;
+    }
+    let total = (ip.total_length as usize).min(packet.len());
+    if total <= header_len {
+        return None;
+    }
+    let payload = &packet[header_len..total];
+    let frag = (frag_payload / 8) * 8;
+    if frag < 8 || payload.len() <= frag {
+        return None;
+    }
+    let mut fragments = Vec::new();
+    let mut offset = 0usize;
+    while offset < payload.len() {
+        let end = (offset + frag).min(payload.len());
+        let chunk = &payload[offset..end];
+        let mut fragment = Vec::with_capacity(header_len + chunk.len());
+        fragment.extend_from_slice(&packet[..header_len]);
+        let total_len = u16::try_from(header_len + chunk.len()).ok()?;
+        fragment[2..4].copy_from_slice(&total_len.to_be_bytes());
+        // MF (more fragments) on every fragment except the last; the offset is
+        // counted in 8-byte units.
+        let more = if end < payload.len() { 0x2000u16 } else { 0 };
+        let frag_offset = (u16::try_from(offset / 8).ok()? & 0x1fff) | more;
+        fragment[6..8].copy_from_slice(&frag_offset.to_be_bytes());
+        // Recalculate the IPv4 header checksum for the fragment.
+        fragment[10] = 0;
+        fragment[11] = 0;
+        let sum = checksum(&fragment[..header_len]);
+        fragment[10..12].copy_from_slice(&sum.to_be_bytes());
+        fragment.extend_from_slice(chunk);
+        fragments.push(fragment);
+        offset = end;
+    }
+    Some(fragments)
+}
+
+fn ipv6_fragments(packet: &[u8], frag_payload: usize) -> Option<Vec<Vec<u8>>> {
+    let ip = parse_ipv6(packet)?;
+    if ip.next_header != 6 || packet.len() < 40 {
+        return None;
+    }
+    let payload_end = (40 + ip.payload_len as usize).min(packet.len());
+    if payload_end <= 40 {
+        return None;
+    }
+    let payload = &packet[40..payload_end];
+    let frag = (frag_payload / 8) * 8;
+    if frag < 8 || payload.len() <= frag {
+        return None;
+    }
+    let mut fragments = Vec::new();
+    let mut offset = 0usize;
+    // One identification value shared by every fragment of the packet.
+    let identification: u32 = 0x4f42_5355;
+    while offset < payload.len() {
+        let end = (offset + frag).min(payload.len());
+        let chunk = &payload[offset..end];
+        let mut fragment = Vec::with_capacity(48 + chunk.len());
+        fragment.extend_from_slice(&packet[..40]);
+        let payload_len = u16::try_from(8 + chunk.len()).ok()?;
+        fragment[4..6].copy_from_slice(&payload_len.to_be_bytes());
+        fragment[6] = 44; // Fragment extension header.
+        // Fragment header: next header (TCP), reserved, offset + M flag, id.
+        fragment.push(6);
+        fragment.push(0);
+        let more = if end < payload.len() { 1u16 } else { 0 };
+        let frag_offset = u16::try_from(offset / 8).ok()? & 0x1fff;
+        fragment.extend_from_slice(&((frag_offset << 3) | more).to_be_bytes());
+        fragment.extend_from_slice(&identification.to_be_bytes());
+        fragment.extend_from_slice(chunk);
+        fragments.push(fragment);
+        offset = end;
+    }
+    Some(fragments)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +475,67 @@ mod tests {
     fn payload_len_matches() {
         let packet = build_packet(b"abcdef");
         assert_eq!(ip_payload_len(&packet), Some(20 + 6));
+    }
+
+    #[test]
+    fn ipv4_fragments_split_tcp_segment_and_reassemble() {
+        // 20-byte TCP header + 100 bytes of payload; 32-byte fragment payload
+        // gives 4 fragments: 32 + 32 + 32 + 24.
+        let payload: Vec<u8> = (0..100u8).collect();
+        let packet = build_packet(&payload);
+        let fragments = ip_fragments(&packet, 32).expect("fragments");
+        assert_eq!(fragments.len(), 4);
+        let mut reassembled = Vec::new();
+        for (index, fragment) in fragments.iter().enumerate() {
+            let ip = parse_ipv4(fragment).expect("ipv4 fragment");
+            let header_len = (ip.ihl as usize) * 4;
+            assert_eq!(header_len, 20);
+            assert_eq!(checksum(&fragment[..header_len]), 0, "fragment checksum");
+            let flags_offset = u16::from_be_bytes([fragment[6], fragment[7]]);
+            let more = flags_offset & 0x2000 != 0;
+            let offset = (flags_offset & 0x1fff) as usize * 8;
+            assert_eq!(more, index + 1 < fragments.len());
+            assert_eq!(offset, index * 32);
+            assert_eq!(ip.total_length as usize, fragment.len());
+            reassembled.extend_from_slice(&fragment[header_len..]);
+        }
+        // The reassembled payload is the original TCP header + payload.
+        assert_eq!(reassembled, packet[20..]);
+    }
+
+    #[test]
+    fn ipv4_fragments_refuse_a_single_fragment() {
+        let packet = build_packet(b"short");
+        // The TCP header alone (20 bytes) is shorter than the fragment size.
+        assert!(ip_fragments(&packet, 32).is_none());
+        // A non-multiple-of-8 fragment size is rounded down.
+        let fragments = ip_fragments(&packet, 23).expect("fragments");
+        let first_payload = parse_ipv4(&fragments[0]).unwrap().total_length as usize - 20;
+        assert_eq!(first_payload, 16);
+    }
+
+    #[test]
+    fn ipv6_fragments_insert_fragment_header() {
+        let payload: Vec<u8> = (0..60u8).collect();
+        let packet = build_ipv6_packet(&payload);
+        // TCP header (20) + 60 bytes payload = 80 bytes; 32-byte fragments give 3.
+        let fragments = ip_fragments(&packet, 32).expect("fragments");
+        assert_eq!(fragments.len(), 3);
+        let mut reassembled = Vec::new();
+        for (index, fragment) in fragments.iter().enumerate() {
+            let ip = parse_ipv6(fragment).expect("ipv6 fragment");
+            assert_eq!(ip.next_header, 44, "fragment extension header");
+            assert_eq!(ip.payload_len as usize, fragment.len() - 40);
+            // Fragment header starts at offset 40: next header TCP, offset + M.
+            assert_eq!(fragment[40], 6);
+            let offset_m = u16::from_be_bytes([fragment[42], fragment[43]]);
+            let more = offset_m & 1 != 0;
+            let offset = (offset_m >> 3) as usize * 8;
+            assert_eq!(more, index + 1 < fragments.len());
+            assert_eq!(offset, index * 32);
+            reassembled.extend_from_slice(&fragment[48..]);
+        }
+        assert_eq!(reassembled, packet[40..]);
     }
 
     /// Build a minimal IPv6+TCP packet with a payload.

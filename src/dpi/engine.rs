@@ -305,15 +305,18 @@ struct EngineInner {
     /// Outbound UDP flows awaiting a reply, keyed by "remote_ip:remote_port".
     /// Drives stalled-UDP (blocked voice/game path) detection.
     udp_flows: Mutex<HashMap<String, UdpFlow>>,
-    /// Destination UDP ports confirmed blocked (no reply) and now dropped to
-    /// force the application onto a TCP fallback.
-    udp_blocked: Mutex<HashSet<u16>>,
+    /// Remote UDP endpoints ("remote_ip:remote_port") confirmed blocked (no
+    /// reply) and now dropped to force the application onto a TCP fallback.
+    /// Keyed by endpoint, not by port: one dead server on a port must not
+    /// break other working flows on the same port (games, STUN, voice).
+    udp_blocked: Mutex<HashSet<String>>,
     /// ClientHello retransmission tracking, keyed by "host|src_port". Used to
     /// detect a stalled connection (server not answering) and re-probe it.
     tcp_stall: Mutex<HashMap<String, TcpStall>>,
-    /// Hosts already escalated to the expanded strategy set, so a single stall
-    /// does not trigger repeated re-probes.
-    escalated: Mutex<HashSet<String>>,
+    /// Hosts escalated to the expanded strategy set, with the time of the last
+    /// escalation. A host can be re-escalated after the cooldown, and a
+    /// confirmed strategy clears the entry so a later stall probes again.
+    escalated: Mutex<HashMap<String, Instant>>,
     /// Strategy applied to real traffic per host, with the time it was first
     /// applied. A strategy that keeps the connection stable (no stall) for the
     /// passive-confirmation window is confirmed and cached, even when the active
@@ -353,7 +356,7 @@ impl Engine {
             udp_flows: Mutex::new(HashMap::new()),
             udp_blocked: Mutex::new(HashSet::new()),
             tcp_stall: Mutex::new(HashMap::new()),
-            escalated: Mutex::new(HashSet::new()),
+            escalated: Mutex::new(HashMap::new()),
             applied: Mutex::new(HashMap::new()),
         });
         Self { inner, stop }
@@ -506,6 +509,14 @@ impl EngineInner {
             // Also save for the base domain so sibling subdomains reuse it.
             if let Some(base) = base_domain(key) {
                 cache.insert(base, HostState::Ready(strategy));
+            }
+        }
+        // A confirmed strategy clears the escalation state so a later stall can
+        // probe again instead of being stuck with the failed entry.
+        if let Ok(mut escalated) = self.escalated.lock() {
+            escalated.remove(key);
+            if let Some(base) = base_domain(key) {
+                escalated.remove(&base);
             }
         }
         self.persist_cache();
@@ -898,9 +909,17 @@ impl EngineInner {
         entry.retransmissions >= TCP_STALL_RETRANSMISSIONS
     }
 
-    /// True when this host has already been escalated to the expanded set.
+    /// True when this host was escalated recently (within the cooldown), so a
+    /// single stall does not trigger repeated re-probes. After the cooldown a
+    /// new stall may probe again.
     fn is_escalated(&self, key: &str) -> bool {
-        self.escalated.lock().map(|set| set.contains(key)).unwrap_or(false)
+        self.escalated
+            .lock()
+            .map(|map| {
+                map.get(key)
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(ESCALATION_COOLDOWN_SECS))
+            })
+            .unwrap_or(false)
     }
 
     /// Re-probe a stalled host: drop its cached decision, hold the packet and
@@ -910,7 +929,15 @@ impl EngineInner {
         let already = self
             .escalated
             .lock()
-            .map(|mut set| !set.insert(key.to_string()))
+            .map(|mut map| {
+                let recent = map
+                    .get(key)
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(ESCALATION_COOLDOWN_SECS));
+                if !recent {
+                    map.insert(key.to_string(), Instant::now());
+                }
+                recent
+            })
             .unwrap_or(false);
         if already {
             return;
@@ -948,11 +975,6 @@ impl EngineInner {
                 return true;
             }
             if self.config.auto_block_stalled_udp {
-                // Already confirmed blocked: keep dropping to force TCP fallback.
-                if self.is_udp_blocked(udp.dst_port) {
-                    self.bump(|stats| stats.udp_blocked += 1);
-                    return true;
-                }
                 // Skip loopback (the local DNS proxy and other local services)
                 // and well-known service ports: never track or block those.
                 let trackable = udp_remote(packet, true).is_some_and(|(ip, _)| {
@@ -962,8 +984,13 @@ impl EngineInner {
                     let key = udp_remote(packet, true)
                         .map(|(ip, port)| format!("{ip}:{port}"))
                         .unwrap_or_else(|| format!("?:{}", udp.dst_port));
+                    // Already confirmed blocked: keep dropping to force TCP fallback.
+                    if self.is_udp_blocked(&key) {
+                        self.bump(|stats| stats.udp_blocked += 1);
+                        return true;
+                    }
                     self.note_udp_outbound(&key, udp.dst_port, Instant::now());
-                    if self.is_udp_blocked(udp.dst_port) {
+                    if self.is_udp_blocked(&key) {
                         self.bump(|stats| stats.udp_blocked += 1);
                         return true;
                     }
@@ -997,19 +1024,25 @@ impl EngineInner {
         self.is_voice_port(port) || self.is_game_port(port)
     }
 
-    /// Whether `port` was confirmed blocked (no reply) and is now dropped.
-    fn is_udp_blocked(&self, port: u16) -> bool {
-        self.udp_blocked.lock().map(|set| set.contains(&port)).unwrap_or(false)
+    /// Whether the UDP endpoint ("remote_ip:remote_port") was confirmed blocked
+    /// (no reply) and is now dropped.
+    fn is_udp_blocked(&self, key: &str) -> bool {
+        self.udp_blocked
+            .lock()
+            .map(|set| set.contains(key))
+            .unwrap_or(false)
     }
 
     /// Record an outbound UDP packet and sweep for stalled flows. A flow with no
-    /// reply within its threshold is treated as a blocked path: its port is added
-    /// to the drop list and the reason logged, so the application falls back to
-    /// TCP. Explicit voice/game ports use [`UDP_STALL_TIMEOUT_SECS`] and two
-    /// packets; auto-detected ports use [`UDP_AUTO_TIMEOUT_SECS`] and more
-    /// packets, so transient loss on an unknown port is not mistaken for a block.
+    /// reply within its threshold is treated as a blocked path: its remote
+    /// endpoint is added to the drop list and the reason logged, so the
+    /// application falls back to TCP. Only the dead endpoint is dropped, not the
+    /// whole port, so other working servers on the same port keep working.
+    /// Explicit voice/game ports use [`UDP_STALL_TIMEOUT_SECS`] and two packets;
+    /// auto-detected ports use [`UDP_AUTO_TIMEOUT_SECS`] and more packets, so
+    /// transient loss on an unknown port is not mistaken for a block.
     fn note_udp_outbound(&self, key: &str, dst_port: u16, now: Instant) {
-        let mut stalled_ports = Vec::new();
+        let mut stalled_keys = Vec::new();
         {
             let mut flows = match self.udp_flows.lock() {
                 Ok(flows) => flows,
@@ -1059,7 +1092,7 @@ impl EngineInner {
                     continue;
                 }
                 if now.saturating_duration_since(flow.first_out) >= Duration::from_secs(timeout) {
-                    stalled_ports.push(port);
+                    stalled_keys.push(flow_key.clone());
                     remove.push(flow_key.clone());
                 }
             }
@@ -1067,7 +1100,7 @@ impl EngineInner {
                 flows.remove(&flow_key);
             }
         }
-        if stalled_ports.is_empty() {
+        if stalled_keys.is_empty() {
             return;
         }
         {
@@ -1075,14 +1108,13 @@ impl EngineInner {
                 Ok(blocked) => blocked,
                 Err(_) => return,
             };
-            for port in &stalled_ports {
-                blocked.insert(*port);
+            for key in &stalled_keys {
+                blocked.insert(key.clone());
             }
         }
-        let ports: Vec<String> = stalled_ports.iter().map(|p| p.to_string()).collect();
         self.logger.warn(format!(
-            "DPI: UDP-порт(ы) {} — нет ответа (блокировка), исходящий UDP дропается, приложение перейдёт на TCP",
-            ports.join(", ")
+            "DPI: UDP-поток(ы) {} — нет ответа (блокировка), исходящий UDP дропается, приложение перейдёт на TCP",
+            stalled_keys.join(", ")
         ));
         let _ = dst_port;
     }
@@ -1390,6 +1422,64 @@ impl EngineInner {
                     }
                 }
             }
+            StrategyKind::FakeTtlSplit | StrategyKind::FakeTtlDisorder => {
+                // Fake with a low TTL (the DPI sees it, the server never does)
+                // followed by a split or disorder of the real ClientHello.
+                let ttl = if strategy.ttl == 0 {
+                    self.config.fake_ttl
+                } else {
+                    strategy.ttl
+                };
+                let fake = self
+                    .fake_packet(packet, &client_hello, payload)
+                    .and_then(|data| tls::fake_ttl(&data, ttl));
+                self.send_fake(packet, fake, false);
+                let disorder = strategy.kind == StrategyKind::FakeTtlDisorder;
+                let position = if strategy.position == 0 {
+                    2
+                } else {
+                    strategy.position
+                }
+                .min(payload.len().saturating_sub(1));
+                match tls::split_segment(&packet.data, position) {
+                    Some((first, second)) => self.send_segments(packet, first, second, disorder),
+                    None => {
+                        self.bump(|stats| stats.errors += 1);
+                        self.pass(packet);
+                    }
+                }
+            }
+            StrategyKind::FakeBadseqTlsRec => {
+                // badseq fake followed by a TLS record re-frame of the real
+                // ClientHello: combines two independent desync mechanisms.
+                let fake = self
+                    .fake_packet(packet, &client_hello, payload)
+                    .and_then(|data| tls::shift_seq(&data, BADSEQ_SHIFT));
+                self.send_fake(packet, fake, false);
+                let position = if strategy.position == 0 {
+                    1
+                } else {
+                    strategy.position
+                };
+                let modified = tls::tls_record_split(payload, position)
+                    .and_then(|split| tls::replace_payload(&packet.data, &split));
+                match modified {
+                    Some(data) => match self.backend.send(&Packet {
+                        data,
+                        addr: packet.addr.clone(),
+                    }) {
+                        Ok(()) => self.bump(|stats| stats.packets_modified += 1),
+                        Err(_) => {
+                            self.bump(|stats| stats.errors += 1);
+                            self.pass(packet);
+                        }
+                    },
+                    None => {
+                        self.bump(|stats| stats.errors += 1);
+                        self.pass(packet);
+                    }
+                }
+            }
             StrategyKind::SeqOvl | StrategyKind::SeqOvlDisorder => {
                 let disorder = strategy.kind == StrategyKind::SeqOvlDisorder;
                 let position = if strategy.position == 0 {
@@ -1434,6 +1524,21 @@ impl EngineInner {
                         self.bump(|stats| stats.errors += 1);
                         self.pass(packet);
                     }
+                }
+            }
+            StrategyKind::IpFrag => {
+                // Split the packet into IP fragments: a DPI that does not
+                // reassemble IP fragments never sees the ClientHello SNI, while
+                // the server reassembles the original TCP segment. The position
+                // is the fragment payload size in bytes (0 = default 24).
+                let frag = if strategy.position == 0 {
+                    24
+                } else {
+                    strategy.position
+                };
+                match packet::ip_fragments(&packet.data, frag) {
+                    Some(fragments) => self.send_fragments(packet, &fragments),
+                    None => self.pass(packet),
                 }
             }
             StrategyKind::Auto | StrategyKind::None => self.pass(packet),
@@ -1545,6 +1650,39 @@ impl EngineInner {
         self.bump(|stats| stats.packets_modified += 1);
     }
 
+    /// Send IP fragments built from the original packet. The IPv4 header
+    /// checksum is already recalculated per fragment (IPv6 has none), so the
+    /// WinDivert checksum flags are cleared: the driver must inject each
+    /// fragment as-is instead of recomputing a TCP checksum over a partial
+    /// segment.
+    fn send_fragments(&self, packet: &Packet, fragments: &[Vec<u8>]) {
+        if fragments.is_empty() {
+            self.bump(|stats| stats.errors += 1);
+            self.pass(packet);
+            return;
+        }
+        let mut addr = packet.addr.clone();
+        clear_checksum_flags(&mut addr);
+        for (index, fragment) in fragments.iter().enumerate() {
+            if self
+                .backend
+                .send(&Packet {
+                    data: fragment.clone(),
+                    addr: addr.clone(),
+                })
+                .is_err()
+            {
+                self.bump(|stats| stats.errors += 1);
+                if index == 0 {
+                    // Nothing was sent yet: keep the original packet.
+                    self.pass(packet);
+                }
+                return;
+            }
+        }
+        self.bump(|stats| stats.packets_modified += 1);
+    }
+
     /// Inject a fake packet if it was built, repeated [`FAKE_REPEATS`] times
     /// like zapret's `--dpi-desync-repeats` so the DPI definitely processes a
     /// fake before the real ClientHello arrives. With `clear_checksum` the
@@ -1629,10 +1767,13 @@ const UDP_AUTO_TIMEOUT_SECS: u64 = 6;
 const UDP_AUTO_MIN_PACKETS: u32 = 4;
 
 /// Well-known UDP service ports that are never tracked or auto-blocked: DNS,
-/// DHCP, NTP, NetBIOS, STUN/mDNS, IPsec/IKE and OpenVPN. Dropping these would
-/// break unrelated system services, and "no reply" is normal for some of them.
+/// DHCP, NTP, NetBIOS, STUN/TURN, mDNS, IPsec/IKE, OpenVPN and SIP. Dropping
+/// these would break unrelated system services, and "no reply" is normal for
+/// some of them. Google's STUN (19302) and standard STUN/TURN ports are
+/// included because games and WebRTC depend on them.
 const WELL_KNOWN_UDP_PORTS: &[u16] = &[
-    53, 67, 68, 123, 137, 138, 139, 500, 1701, 1900, 4500, 5353, 1194,
+    53, 67, 68, 123, 137, 138, 139, 500, 1701, 1900, 3478, 3479, 4500, 5060, 5061, 5349, 5353,
+    1194, 19302,
 ];
 
 /// Seconds a strategy applied to real traffic must keep the connection stable
@@ -1640,6 +1781,11 @@ const WELL_KNOWN_UDP_PORTS: &[u16] = &[
 /// cached. The active probe may never confirm a strategy (its own ClientHello
 /// can be fingerprint-blocked), so real browser traffic is the reliable signal.
 const PASSIVE_CONFIRM_SECS: u64 = 8;
+
+/// Minimum seconds between two escalation re-probes of the same host. A
+/// confirmed strategy clears the timer, so this only throttles repeated stalls
+/// while a re-probe is still running.
+const ESCALATION_COOLDOWN_SECS: u64 = 30;
 
 /// Clear the `TCPChecksum` bit in a WinDivert address.
 ///
@@ -1655,6 +1801,20 @@ fn clear_tcp_checksum_flag(addr: &mut [u8]) {
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&addr[8..16]);
     let flags = u64::from_ne_bytes(bytes) & !(1u64 << 22);
+    addr[8..16].copy_from_slice(&flags.to_ne_bytes());
+}
+
+/// Clear the `IPChecksum`, `TCPChecksum` and `UDPChecksum` bits in a WinDivert
+/// address (bits 21, 22 and 23 of the packed flags at offset 8). Used when the
+/// packet is injected exactly as built, such as IP fragments whose IPv4 header
+/// checksum was already recalculated.
+fn clear_checksum_flags(addr: &mut [u8]) {
+    if addr.len() < 16 {
+        return;
+    }
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&addr[8..16]);
+    let flags = u64::from_ne_bytes(bytes) & !((1u64 << 21) | (1u64 << 22) | (1u64 << 23));
     addr[8..16].copy_from_slice(&flags.to_ne_bytes());
 }
 
@@ -2070,6 +2230,9 @@ fn auto_probe_candidates() -> Vec<Strategy> {
         position(StrategyKind::FakeTsDisorder, 2),
         Strategy::new(StrategyKind::FakeTs),
         Strategy::new(StrategyKind::FakeTlsRec),
+        position(StrategyKind::FakeTtlSplit, 2),
+        position(StrategyKind::FakeTtlDisorder, 2),
+        Strategy::new(StrategyKind::FakeBadseqTlsRec),
         Strategy::new(StrategyKind::FakeMd5SigSplit),
         Strategy::new(StrategyKind::FakeMd5SigDisorder),
         position(StrategyKind::FakeSplit, 2),
@@ -2099,6 +2262,16 @@ fn auto_probe_candidates() -> Vec<Strategy> {
         position(StrategyKind::FakeSplit, 1),
         position(StrategyKind::FakeDisorder, 1),
     ];
+    // IP fragmentation: a DPI that does not reassemble IP fragments never sees
+    // the SNI, while the server reassembles the original TCP segment. The
+    // position is the fragment payload size.
+    for position in [24usize, 16, 32] {
+        candidates.push(Strategy {
+            kind: StrategyKind::IpFrag,
+            position,
+            ttl: 0,
+        });
+    }
     // Low-TTL fakes help when the DPI sits closer than the server, but Google
     // GGC nodes are often close to the ISP and a TTL fake may reach the
     // server, so they are tried last.
@@ -2151,6 +2324,9 @@ fn escalated_probe_candidates() -> Vec<Strategy> {
         position(StrategyKind::FakeMd5SigDisorder, 1),
         position(StrategyKind::FakeTsSplit, 1),
         position(StrategyKind::FakeTsDisorder, 1),
+        position(StrategyKind::FakeTtlSplit, 1),
+        position(StrategyKind::FakeTtlDisorder, 1),
+        position(StrategyKind::FakeBadseqTlsRec, 2),
     ]);
     // A wider TTL sweep for the plain fake, covering both very low and higher
     // TTLs than the base set.
@@ -2159,6 +2335,15 @@ fn escalated_probe_candidates() -> Vec<Strategy> {
             kind: StrategyKind::Fake,
             position: 0,
             ttl,
+        });
+    }
+    // More IP fragment sizes: very small fragments split even the TCP header
+    // from the TLS record header, larger ones keep more of the record.
+    for position in [8usize, 48, 64] {
+        candidates.push(Strategy {
+            kind: StrategyKind::IpFrag,
+            position,
+            ttl: 0,
         });
     }
     candidates
@@ -2353,11 +2538,15 @@ fn is_reusable_fallback(kind: StrategyKind) -> bool {
             | StrategyKind::FakeTsSplit
             | StrategyKind::FakeTsDisorder
             | StrategyKind::FakeTlsRec
+            | StrategyKind::FakeTtlSplit
+            | StrategyKind::FakeTtlDisorder
+            | StrategyKind::FakeBadseqTlsRec
             | StrategyKind::TlsRec
             | StrategyKind::SeqOvl
             | StrategyKind::SeqOvlDisorder
             | StrategyKind::MultiSplit
             | StrategyKind::Oob
+            | StrategyKind::IpFrag
     )
 }
 
@@ -2648,9 +2837,9 @@ mod tests {
         let t1 = t0 + Duration::from_secs(10);
         engine.inner.note_udp_outbound("142.251.157.4:50001", 50001, t0);
         engine.inner.note_udp_outbound("142.251.157.4:50001", 50001, t1);
-        assert!(engine.inner.is_udp_blocked(50001));
+        assert!(engine.inner.is_udp_blocked("142.251.157.4:50001"));
 
-        // A further outbound packet to the blocked port is dropped, not passed.
+        // A further outbound packet to the blocked endpoint is dropped, not passed.
         engine.inner.process(&Packet {
             data: udp_packet(52000, 50001, b"voice"),
             addr: addr_with_direction(true),
@@ -2677,7 +2866,7 @@ mod tests {
         // An inbound reply marks the flow answered, so it is never blocked.
         engine.inner.note_udp_inbound("142.251.157.4:50001");
         engine.inner.note_udp_outbound("142.251.157.4:50001", 50001, t1);
-        assert!(!engine.inner.is_udp_blocked(50001));
+        assert!(!engine.inner.is_udp_blocked("142.251.157.4:50001"));
     }
 
     #[test]
@@ -2699,10 +2888,39 @@ mod tests {
         engine.inner.note_udp_outbound("203.0.113.7:60000", 60000, t0);
         engine.inner.note_udp_outbound("203.0.113.7:60000", 60000, t0 + Duration::from_secs(2));
         engine.inner.note_udp_outbound("203.0.113.7:60000", 60000, t0 + Duration::from_secs(4));
-        assert!(!engine.inner.is_udp_blocked(60000), "3 packets must not block");
-        // The fourth packet past the timeout blocks the port.
+        assert!(
+            !engine.inner.is_udp_blocked("203.0.113.7:60000"),
+            "3 packets must not block"
+        );
+        // The fourth packet past the timeout blocks the endpoint.
         engine.inner.note_udp_outbound("203.0.113.7:60000", 60000, t0 + Duration::from_secs(7));
-        assert!(engine.inner.is_udp_blocked(60000));
+        assert!(engine.inner.is_udp_blocked("203.0.113.7:60000"));
+    }
+
+    #[test]
+    fn udp_block_targets_only_the_dead_endpoint() {
+        let backend = RecordingBackend::new();
+        let engine = Engine::new(
+            EngineConfig::from(&config(), Strategy::new(StrategyKind::Fake)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(10);
+        // One server on port 19340 answers, another on the same port is dead.
+        engine.inner.note_udp_outbound("198.51.100.10:19340", 19340, t0);
+        engine.inner.note_udp_inbound("198.51.100.10:19340");
+        engine.inner.note_udp_outbound("203.0.113.20:19340", 19340, t0);
+        engine.inner.note_udp_outbound("203.0.113.20:19340", 19340, t1);
+        engine.inner.note_udp_outbound("203.0.113.20:19340", 19340, t1);
+        engine.inner.note_udp_outbound("203.0.113.20:19340", 19340, t1);
+        engine.inner.note_udp_outbound("203.0.113.20:19340", 19340, t1);
+        assert!(engine.inner.is_udp_blocked("203.0.113.20:19340"));
+        assert!(!engine.inner.is_udp_blocked("198.51.100.10:19340"));
     }
 
     #[test]
@@ -2725,7 +2943,30 @@ mod tests {
         };
         assert!(!engine.inner.handle_udp(&packet, 20));
         assert!(engine.inner.udp_flows.lock().unwrap().is_empty());
-        assert!(!engine.inner.is_udp_blocked(53));
+        assert!(!engine.inner.is_udp_blocked("142.251.157.4:53"));
+    }
+
+    #[test]
+    fn stun_port_is_well_known_and_not_tracked() {
+        let backend = RecordingBackend::new();
+        let engine = Engine::new(
+            EngineConfig::from(&config(), Strategy::new(StrategyKind::Fake)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        // Google STUN (19302) must never be tracked or auto-blocked: games and
+        // WebRTC depend on it.
+        let packet = Packet {
+            data: udp_packet(52000, 19302, b"\x00\x01\x00\x00"),
+            addr: addr_with_direction(true),
+        };
+        assert!(!engine.inner.handle_udp(&packet, 20));
+        assert!(engine.inner.udp_flows.lock().unwrap().is_empty());
+        assert!(!engine.inner.is_udp_blocked("142.251.157.4:19302"));
     }
 
     #[test]
@@ -3818,11 +4059,15 @@ mod tests {
             StrategyKind::FakeTsSplit,
             StrategyKind::FakeTsDisorder,
             StrategyKind::FakeTlsRec,
+            StrategyKind::FakeTtlSplit,
+            StrategyKind::FakeTtlDisorder,
+            StrategyKind::FakeBadseqTlsRec,
             StrategyKind::TlsRec,
             StrategyKind::SeqOvl,
             StrategyKind::SeqOvlDisorder,
             StrategyKind::MultiSplit,
             StrategyKind::Oob,
+            StrategyKind::IpFrag,
         ] {
             assert!(
                 is_reusable_fallback(kind),
@@ -3858,5 +4103,78 @@ mod tests {
         bytes.copy_from_slice(&addr[8..16]);
         let flags = u64::from_ne_bytes(bytes);
         assert_eq!(flags, (1u64 << 17) | (1u64 << 21));
+    }
+
+    #[test]
+    fn clear_checksum_flags_clears_ip_tcp_and_udp_bits() {
+        let mut addr = vec![0u8; 64];
+        let flags = (1u64 << 17) | (1u64 << 21) | (1u64 << 22) | (1u64 << 23);
+        addr[8..16].copy_from_slice(&flags.to_ne_bytes());
+        clear_checksum_flags(&mut addr);
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&addr[8..16]);
+        assert_eq!(u64::from_ne_bytes(bytes), 1u64 << 17);
+    }
+
+    #[test]
+    fn ip_frag_sends_ip_fragments_that_reassemble_to_the_original() {
+        let payload = tls::tests::real_client_hello();
+        let original = ipv4_packet(&payload);
+        let backend = RecordingBackend::new();
+        let engine = engine_with(
+            Strategy {
+                kind: StrategyKind::IpFrag,
+                position: 24,
+                ttl: 0,
+            },
+            &backend,
+        );
+        engine.inner.process(&Packet {
+            data: original.clone(),
+            addr: vec![0u8; 64],
+        });
+        let entries = backend.sent.lock().unwrap().clone();
+        assert!(
+            entries.len() >= 2,
+            "the ClientHello must be split into IP fragments"
+        );
+        let mut reassembled = Vec::new();
+        for (fragment, addr) in &entries {
+            assert_ne!(fragment, &original, "the original packet must not be sent");
+            let ip = packet::parse_ipv4(fragment).expect("ipv4 fragment");
+            let header_len = (ip.ihl as usize) * 4;
+            assert_eq!(ip.total_length as usize, fragment.len());
+            // The checksum flags are cleared so WinDivert injects the fragment
+            // as built (IPv4 header checksum already recalculated).
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&addr[8..16]);
+            let flags = u64::from_ne_bytes(bytes);
+            assert_eq!(flags & ((1u64 << 21) | (1u64 << 22) | (1u64 << 23)), 0);
+            reassembled.extend_from_slice(&fragment[header_len..]);
+        }
+        // The fragments reassemble into the original TCP segment.
+        assert_eq!(reassembled, original[20..]);
+    }
+
+    #[test]
+    fn remember_clears_escalation_state() {
+        let backend = RecordingBackend::new();
+        let engine = engine_with(Strategy::new(StrategyKind::FakeBadseqSplit), &backend);
+        engine
+            .inner
+            .escalated
+            .lock()
+            .unwrap()
+            .insert("rr3---sn-test.googlevideo.com".to_string(), Instant::now());
+        assert!(engine.inner.is_escalated("rr3---sn-test.googlevideo.com"));
+        engine.inner.remember(
+            "rr3---sn-test.googlevideo.com",
+            Strategy {
+                kind: StrategyKind::FakeBadseqSplit,
+                position: 1,
+                ttl: 0,
+            },
+        );
+        assert!(!engine.inner.is_escalated("rr3---sn-test.googlevideo.com"));
     }
 }

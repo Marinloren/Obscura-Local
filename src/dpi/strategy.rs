@@ -71,6 +71,18 @@ pub enum StrategyKind {
     FakeTsDisorder,
     /// Fake ClientHello (badsum) followed by `tlsrec` of the real one.
     FakeTlsRec,
+    /// Fake ClientHello with a low TTL followed by a split of the real one.
+    FakeTtlSplit,
+    /// Fake ClientHello with a low TTL followed by a disorder split of the
+    /// real one.
+    FakeTtlDisorder,
+    /// Fake ClientHello (badseq) followed by `tlsrec` of the real one.
+    FakeBadseqTlsRec,
+    /// Fragment the ClientHello packet into IP fragments (IPv4 or IPv6) so a
+    /// DPI that does not reassemble IP fragments never sees the SNI. The
+    /// server reassembles the fragments into the original TCP segment, so the
+    /// TLS handshake stays intact. The parameter is the fragment payload size.
+    IpFrag,
     /// Do not modify anything.
     None,
 }
@@ -149,6 +161,14 @@ impl Strategy {
                 StrategyKind::FakeTsDisorder
             }
             "fake-tlsrec" | "faketlsrec" | "fake+tlsrec" => StrategyKind::FakeTlsRec,
+            "fake-ttl-split" | "ttl-split" | "fake+ttl+split" => StrategyKind::FakeTtlSplit,
+            "fake-ttl-disorder" | "ttl-disorder" | "fake+ttl+disorder" => {
+                StrategyKind::FakeTtlDisorder
+            }
+            "fake-badseq-tlsrec" | "badseq-tlsrec" | "fake+badseq+tlsrec" => {
+                StrategyKind::FakeBadseqTlsRec
+            }
+            "ipfrag" | "ip-frag" | "frag" | "ipfragment" => StrategyKind::IpFrag,
             "none" | "off" => StrategyKind::None,
             other => anyhow::bail!("unknown dpi strategy '{other}'"),
         };
@@ -173,9 +193,13 @@ impl Strategy {
                 | StrategyKind::FakeBadseqDisorder
                 | StrategyKind::FakeTsSplit
                 | StrategyKind::FakeTsDisorder
+                | StrategyKind::FakeTtlSplit
+                | StrategyKind::FakeTtlDisorder
+                | StrategyKind::FakeBadseqTlsRec
                 | StrategyKind::TlsRec
                 | StrategyKind::SeqOvl
-                | StrategyKind::SeqOvlDisorder => strategy.position = parsed as usize,
+                | StrategyKind::SeqOvlDisorder
+                | StrategyKind::IpFrag => strategy.position = parsed as usize,
                 StrategyKind::Fake => strategy.ttl = parsed.clamp(1, 255) as u8,
                 _ => {}
             }
@@ -214,6 +238,10 @@ impl Strategy {
             StrategyKind::FakeTsSplit => "fake-ts-split",
             StrategyKind::FakeTsDisorder => "fake-ts-disorder",
             StrategyKind::FakeTlsRec => "fake-tlsrec",
+            StrategyKind::FakeTtlSplit => "fake-ttl-split",
+            StrategyKind::FakeTtlDisorder => "fake-ttl-disorder",
+            StrategyKind::FakeBadseqTlsRec => "fake-badseq-tlsrec",
+            StrategyKind::IpFrag => "ipfrag",
             StrategyKind::None => "none",
         };
         if self.kind == StrategyKind::Fake {
@@ -321,6 +349,24 @@ impl Strategy {
             StrategyKind::FakeTlsRec => {
                 "Фейковый ClientHello + две TLS-записи настоящего".to_string()
             }
+            StrategyKind::FakeTtlSplit => {
+                "Фейковый ClientHello с низким TTL + разделение настоящего".to_string()
+            }
+            StrategyKind::FakeTtlDisorder => {
+                "Фейковый ClientHello с низким TTL + обратный порядок сегментов".to_string()
+            }
+            StrategyKind::FakeBadseqTlsRec => {
+                "Фейковый ClientHello (badseq) + две TLS-записи настоящего".to_string()
+            }
+            StrategyKind::IpFrag if self.position == 0 => {
+                "Фрагментация IP-пакета ClientHello".to_string()
+            }
+            StrategyKind::IpFrag => {
+                format!(
+                    "Фрагментация IP-пакета ClientHello (размер фрагмента {})",
+                    self.position
+                )
+            }
             StrategyKind::None => "Без модификации пакетов".to_string(),
         }
     }
@@ -420,6 +466,16 @@ impl Strategy {
             Strategy::new(StrategyKind::FakeSplit),
             Strategy::new(StrategyKind::FakeDisorder),
             Strategy::new(StrategyKind::Split),
+            Strategy {
+                kind: StrategyKind::IpFrag,
+                position: 24,
+                ttl: 0,
+            },
+            Strategy {
+                kind: StrategyKind::IpFrag,
+                position: 16,
+                ttl: 0,
+            },
         ]
     }
 }
@@ -478,6 +534,20 @@ mod tests {
         assert_eq!(
             Strategy::parse("fake-tlsrec").unwrap().kind,
             StrategyKind::FakeTlsRec
+        );
+        assert_eq!(Strategy::parse("ipfrag").unwrap().kind, StrategyKind::IpFrag);
+        assert_eq!(Strategy::parse("ipfrag:24").unwrap().position, 24);
+        assert_eq!(
+            Strategy::parse("fake-ttl-split").unwrap().kind,
+            StrategyKind::FakeTtlSplit
+        );
+        assert_eq!(
+            Strategy::parse("fake-ttl-disorder").unwrap().kind,
+            StrategyKind::FakeTtlDisorder
+        );
+        assert_eq!(
+            Strategy::parse("fake-badseq-tlsrec").unwrap().kind,
+            StrategyKind::FakeBadseqTlsRec
         );
         assert_eq!(Strategy::parse("none").unwrap().kind, StrategyKind::None);
     }
