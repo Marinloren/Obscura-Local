@@ -984,10 +984,15 @@ impl EngineInner {
                 return true;
             }
             if self.config.auto_block_stalled_udp {
-                // Skip loopback (the local DNS proxy and other local services)
-                // and well-known service ports: never track or block those.
+                // Skip loopback (the local DNS proxy and other local services),
+                // multicast/broadcast (LAN discovery, mDNS: no unicast reply is
+                // ever expected) and well-known service ports.
                 let trackable = udp_remote(packet, true).is_some_and(|(ip, _)| {
-                    !ip.is_loopback() && !is_well_known_udp_port(udp.dst_port)
+                    !ip.is_loopback()
+                        && !ip.is_multicast()
+                        && !ip.is_unspecified()
+                        && !is_broadcast_like(ip)
+                        && !is_well_known_udp_port(udp.dst_port)
                 });
                 if trackable {
                     let key = udp_remote(packet, true)
@@ -1009,25 +1014,26 @@ impl EngineInner {
                             payload.len()
                         ));
                     }
-                    // IP-fragment the DTLS handshake (and the first packet of a
-                    // voice/game flow): a DPI that does not reassemble IP
-                    // fragments never sees it, while the server reassembles the
-                    // original UDP datagram unchanged.
-                    if self.config.udp_ipfrag
-                        && voice
-                        && should_fragment_udp(payload, first)
-                    {
+                    // Register the flow BEFORE any fragmentation: a fragmented
+                    // packet returns early, and if the flow were not recorded
+                    // every following packet would look like the first one and
+                    // be fragmented too.
+                    self.note_udp_outbound(&key, udp.dst_port, Instant::now());
+                    if self.is_udp_blocked(&key) {
+                        self.bump(|stats| stats.udp_blocked += 1);
+                        return true;
+                    }
+                    // IP-fragment the DTLS handshake (and the STUN IP-discovery
+                    // request): a DPI that does not reassemble IP fragments
+                    // never sees it, while the server reassembles the original
+                    // UDP datagram unchanged.
+                    if self.config.udp_ipfrag && should_fragment_udp(payload) {
                         if let Some(fragments) =
                             packet::ip_fragments(&packet.data, UDP_FRAG_PAYLOAD)
                         {
                             self.send_fragments(packet, &fragments);
                             return true;
                         }
-                    }
-                    self.note_udp_outbound(&key, udp.dst_port, Instant::now());
-                    if self.is_udp_blocked(&key) {
-                        self.bump(|stats| stats.udp_blocked += 1);
-                        return true;
                     }
                 }
             }
@@ -1099,8 +1105,15 @@ impl EngineInner {
                 Ok(flows) => flows,
                 Err(_) => return,
             };
-            if flows.len() >= 256 && !flows.contains_key(key) {
-                if let Some(oldest) = flows.keys().next().cloned() {
+            if flows.len() >= UDP_FLOW_LIMIT && !flows.contains_key(key) {
+                // Evict the least recently active flow (not an arbitrary
+                // HashMap key): a long-running flow must not be forgotten
+                // mid-way just because many short ones arrived.
+                if let Some(oldest) = flows
+                    .iter()
+                    .min_by_key(|(_, flow)| flow.last_out)
+                    .map(|(flow_key, _)| flow_key.clone())
+                {
                     flows.remove(&oldest);
                 }
             }
@@ -1830,6 +1843,21 @@ const ESCALATION_COOLDOWN_SECS: u64 = 30;
 /// 24 bytes is rounded down to the 8-byte fragment offset unit.
 const UDP_FRAG_PAYLOAD: usize = 24;
 
+/// Maximum number of tracked UDP flows. Steam and games can open hundreds of
+/// short flows at once (relay probing), so the table is sized for that and the
+/// least recently active flow is evicted when it fills up.
+const UDP_FLOW_LIMIT: usize = 512;
+
+/// True for an IPv4 address that looks like a subnet broadcast (last octet
+/// 255) or the limited broadcast 255.255.255.255. Such flows never get a
+/// unicast reply, so tracking them would only produce false "no reply" blocks.
+fn is_broadcast_like(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.octets()[3] == 255,
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+
 /// Classify a UDP payload for diagnostics: DTLS handshake, STUN, RTP or plain
 /// UDP. Used to see how far the Discord voice handshake gets.
 fn udp_packet_kind(payload: &[u8]) -> &'static str {
@@ -1845,15 +1873,17 @@ fn udp_packet_kind(payload: &[u8]) -> &'static str {
 }
 
 /// Whether an outbound voice/game UDP packet should be sent as IP fragments:
-/// every DTLS handshake record (ClientHello, ServerHello, Certificate, ...)
-/// and the first packet of a flow (the STUN/IP-discovery request). Media
-/// packets (RTP/SRTP) are left untouched to keep the overhead low.
-fn should_fragment_udp(payload: &[u8], first_packet: bool) -> bool {
+/// only the DTLS handshake records (content type 0x16, version 0xfe) and the
+/// STUN binding requests Discord uses for IP discovery. Game payloads and
+/// media (RTP/SRTP) are left untouched: splitting a 1300-byte game datagram
+/// into ~55 IP fragments would add latency and loss for no benefit.
+fn should_fragment_udp(payload: &[u8]) -> bool {
     if payload.len() < 2 {
         return false;
     }
     let dtls = payload[0] == 0x16 && payload[1] == 0xfe;
-    dtls || first_packet
+    let stun = (payload[0] == 0x00 || payload[0] == 0x01) && payload[1] == 0x01;
+    dtls || stun
 }
 
 /// Clear the `TCPChecksum` bit in a WinDivert address.
@@ -4260,13 +4290,61 @@ mod tests {
     }
 
     #[test]
-    fn should_fragment_dtls_and_first_packet_only() {
+    fn should_fragment_dtls_and_stun_only() {
         let dtls = [0x16, 0xfe, 0xfd, 0x00];
+        let stun = [0x00, 0x01, 0x00, 0x00];
         let rtp = [0x80, 0x60, 0x00, 0x01];
-        assert!(should_fragment_udp(&dtls, false));
-        assert!(should_fragment_udp(&rtp, true), "first packet of a flow");
-        assert!(!should_fragment_udp(&rtp, false), "media packet is left alone");
-        assert!(!should_fragment_udp(&[0x16], false), "truncated payload");
+        assert!(should_fragment_udp(&dtls), "DTLS handshake");
+        assert!(should_fragment_udp(&stun), "STUN IP discovery");
+        assert!(!should_fragment_udp(&rtp), "media packet is left alone");
+        assert!(!should_fragment_udp(&[0x16]), "truncated payload");
+        assert!(!should_fragment_udp(&[0x55; 1300]), "game payload is left alone");
+    }
+
+    #[test]
+    fn udp_game_packet_is_tracked_and_not_fragmented() {
+        let backend = RecordingBackend::new();
+        let engine = engine_with(Strategy::new(StrategyKind::FakeBadseqSplit), &backend);
+        // A 1300-byte game payload on a game port: must pass untouched (not
+        // split into ~55 IP fragments) and the flow must be registered, so the
+        // next packet is not treated as a new flow again.
+        let payload = vec![0x55u8; 1300];
+        let packet = udp_packet(52000, 27016, &payload);
+        engine.inner.process(&Packet {
+            data: packet.clone(),
+            addr: addr_with_direction(true),
+        });
+        let sent = backend.sent_packets();
+        assert_eq!(sent.len(), 1, "the game packet must not be fragmented");
+        assert_eq!(sent[0], packet);
+        assert!(
+            engine.inner.udp_flow_seen("142.251.157.4:27016"),
+            "the game flow must be tracked"
+        );
+    }
+
+    #[test]
+    fn udp_multicast_and_broadcast_are_not_tracked() {
+        let backend = RecordingBackend::new();
+        let engine = engine_with(Strategy::new(StrategyKind::FakeBadseqSplit), &backend);
+        for (dst, label) in [
+            ([239, 192, 152, 143], "multicast"),
+            ([172, 22, 239, 255], "broadcast"),
+        ] {
+            let mut packet = udp_packet(52000, 27036, &[0x55u8; 64]);
+            packet[16..20].copy_from_slice(&dst);
+            engine.inner.process(&Packet {
+                data: packet.clone(),
+                addr: addr_with_direction(true),
+            });
+            let key = format!("{}.{}.{}.{}:27036", dst[0], dst[1], dst[2], dst[3]);
+            assert!(
+                !engine.inner.udp_flow_seen(&key),
+                "{label} address must not be tracked"
+            );
+        }
+        // No packet was dropped or modified either.
+        assert_eq!(backend.sent_packets().len(), 2);
     }
 
     #[test]

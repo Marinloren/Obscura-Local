@@ -397,6 +397,27 @@
 - The DPI bypass no longer depends on the DNS port being bindable.
 - `cargo test`: 189 passed, 0 failed, 1 ignored.
 
+## 1.6.2 — UDP fragmentation fixes from the 1.6.1 log
+- Feedback on 1.6.1: Discord and games still did not work. The log showed
+  hundreds of Steam game flows (27000-27100, 1300-byte packets) each logged
+  "жду ответ" on every packet, no "получен ответ" lines, and no Discord voice
+  UDP at all.
+- Bug 1: a fragmented UDP packet returned before `note_udp_outbound`, so the
+  flow was never registered: every following packet looked like the first one,
+  was fragmented again and never tracked (no inbound logging, no stall
+  blocking). The flow is now registered before fragmentation.
+- Bug 2: `should_fragment_udp` fragmented the first packet of ANY flow, so
+  each 1300-byte game datagram was split into ~55 IP fragments. Now only DTLS
+  handshake records (0x16 0xfe) and STUN binding requests (0x00/0x01 0x01)
+  are fragmented; game payloads and RTP/SRTP are left untouched.
+- Bug 3: the flow table evicted an arbitrary HashMap key at 256 entries, so
+  Steam's relay probing (hundreds of short flows) dropped live flows
+  mid-way. It now evicts the least recently active flow at 512 entries.
+- Multicast, broadcast (x.x.x.255) and unspecified destinations are not
+  tracked: they never get a unicast reply (mDNS 239.192.152.143:6771 and
+  Steam LAN discovery 172.22.239.255:27036 were being blocked).
+- `cargo test`: 191 passed, 0 failed, 1 ignored.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.
