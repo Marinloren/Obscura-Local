@@ -386,6 +386,17 @@
 - Google STUN range 19302-19309 is treated as well-known and never tracked.
 - `cargo test`: 189 passed, 0 failed, 1 ignored.
 
+## 1.6.1.1 — DNS port fallback (port 5353 occupied by mDNS/browser)
+- Feedback on 1.6.1: the log showed the DNS service failing with
+  `cannot bind UDP on 127.0.0.1:5353 (os error 10013)` while YandexBrowser and
+  msedgewebview2 held UDP 5353 (mDNS). The service died at startup, so the
+  DNS part of the bypass never ran.
+- `server::run` now binds the configured port first and falls back to the next
+  free port (up to 8 attempts) for UDP or TCP, logging the fallback. The GUI
+  shows the actual bound address when it differs from the configured one.
+- The DPI bypass no longer depends on the DNS port being bindable.
+- `cargo test`: 189 passed, 0 failed, 1 ignored.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.

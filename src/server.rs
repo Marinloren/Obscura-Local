@@ -265,6 +265,9 @@ pub async fn run(
     metrics: Arc<Metrics>,
 ) -> Result<()> {
     let addr = config.socket_addr()?;
+    // The DNS port is usually taken by the OS resolver (mDNS) or a browser;
+    // fall back to the next free port so the DPI bypass keeps working.
+    let (addr, udp, tcp) = bind_listeners(config, addr, &log).await?;
     let resolver = Arc::new(ResolverPool::new(
         config.resolver.endpoints.clone(),
         config.request_timeout(),
@@ -295,29 +298,6 @@ pub async fn run(
         permits: Arc::new(Semaphore::new(config.server.max_parallel.max(1))),
         log_queries: config.server.log_queries,
         validator,
-    };
-
-    let udp = if config.server.udp_enabled {
-        match bind_udp(addr, &log).await {
-            Ok(socket) => Some(Arc::new(socket)),
-            Err(error) => {
-                let _ = ready.send(Err(error.to_string()));
-                return Err(error);
-            }
-        }
-    } else {
-        None
-    };
-    let tcp = if config.server.tcp_enabled {
-        match bind_tcp(addr, &log).await {
-            Ok(listener) => Some(Arc::new(listener)),
-            Err(error) => {
-                let _ = ready.send(Err(error.to_string()));
-                return Err(error);
-            }
-        }
-    } else {
-        None
     };
 
     let bound = udp
@@ -407,42 +387,64 @@ pub async fn run(
     Ok(())
 }
 
-fn bail_with_log(log: &Logger, message: String) -> anyhow::Error {
-    log.error(message.clone());
-    anyhow::anyhow!(message)
-}
-
-async fn bind_udp(addr: SocketAddr, log: &Logger) -> Result<UdpSocket> {
-    match UdpSocket::bind(addr).await {
-        Ok(socket) => Ok(socket),
-        Err(error) => Err(bail_with_log(
-            log,
-            format!("cannot bind UDP on {addr}: {}", explain_bind_error(addr, &error)),
-        )),
-    }
-}
-
-async fn bind_tcp(addr: SocketAddr, log: &Logger) -> Result<TcpListener> {
-    match TcpListener::bind(addr).await {
-        Ok(listener) => Ok(listener),
-        Err(listener_error) => {
-            // A UDP bind failure on the same port usually has the same cause.
-            let udp_hint = UdpSocket::bind(addr)
-                .await
-                .err()
-                .map(|error| explain_bind_error(addr, &error));
-            Err(bail_with_log(
-                log,
-                format!(
-                    "cannot bind TCP on {addr}: {}{}",
-                    explain_bind_error(addr, &listener_error),
-                    udp_hint
-                        .map(|hint| format!(" (UDP: {hint})"))
-                        .unwrap_or_default()
-                ),
-            ))
+/// Bind the UDP and TCP listeners for the configured address. When the DNS
+/// port is taken (mDNS, a browser, Hyper-V exclusion) the next free port is
+/// tried, so the DPI bypass keeps working even when the DNS service cannot
+/// bind the configured port. The bound address is returned so the caller can
+/// log it and the UI can point the system resolver at it.
+async fn bind_listeners(
+    config: &Config,
+    addr: SocketAddr,
+    log: &Logger,
+) -> Result<(SocketAddr, Option<Arc<UdpSocket>>, Option<Arc<TcpListener>>)> {
+    let mut candidate = addr;
+    // Try the configured port first, then the next few ports. The DNS port is
+    // often held by the OS resolver (mDNS) or a browser; falling back keeps
+    // the proxy (and the DPI bypass) alive instead of failing hard.
+    let mut last_error: Option<std::io::Error> = None;
+    for _ in 0..8 {
+        if config.server.udp_enabled {
+            match UdpSocket::bind(candidate).await {
+                Ok(socket) => {
+                    if candidate != addr {
+                        log.info(format!(
+                            "DNS port {} занят, слушаю на {}: udp",
+                            addr.port(),
+                            candidate.port()
+                        ));
+                    }
+                    return Ok((candidate, Some(Arc::new(socket)), None));
+                }
+                Err(error) => last_error = Some(error),
+            }
         }
+        if config.server.tcp_enabled {
+            match TcpListener::bind(candidate).await {
+                Ok(listener) => {
+                    if candidate != addr {
+                        log.info(format!(
+                            "DNS port {} занят, слушаю на {}: tcp",
+                            addr.port(),
+                            candidate.port()
+                        ));
+                    }
+                    return Ok((candidate, None, Some(Arc::new(listener))));
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let next_port = match candidate.port().checked_add(1) {
+            Some(port) => port,
+            None => break,
+        };
+        candidate.set_port(next_port);
     }
+    // Nothing bound: report the original error for the configured address.
+    Err(anyhow::anyhow!(
+        "cannot bind UDP/TCP on {}: {}",
+        addr,
+        explain_bind_error(addr, &last_error.unwrap_or_else(|| std::io::Error::other("unknown error")))
+    ))
 }
 
 /// Turn a raw bind error into something the user can act on.

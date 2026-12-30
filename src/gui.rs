@@ -631,7 +631,9 @@ impl ObscuraApp {
 
     /// Drop a service handle whose startup failed (for example a port bind
     /// error) so the start button becomes available again and the overview
-    /// stops showing stale metrics.
+    /// stops showing stale metrics. When the service started on a fallback
+    /// port (the configured DNS port was taken), the status shows the actual
+    /// address so the user can point the system resolver at it.
     fn refresh_service_state(&mut self) {
         let failed = match &self.running {
             Some(handle) => match handle.status() {
@@ -649,6 +651,17 @@ impl ObscuraApp {
             self.running = None;
             self.status = format!("Ошибка запуска службы: {message}");
             self.logger.error(format!("DNS service failed to start: {message}"));
+            return;
+        }
+        if let Some(handle) = &self.running {
+            if let Ok(addr) = handle.status() {
+                if addr.port() != self.config.socket_addr().map(|a| a.port()).unwrap_or(0) {
+                    self.status = format!(
+                        "Служба слушает {addr} — DNS порт {} занят, укажите его в настройках системного DNS",
+                        self.config.socket_addr().map(|a| a.port()).unwrap_or(0)
+                    );
+                }
+            }
         }
     }
 
