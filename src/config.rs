@@ -127,14 +127,14 @@ pub struct DpiConfig {
     pub block_quic: bool,
     /// UDP destination ports to intercept for voice/video apps (Discord, etc.).
     /// Defaults cover the Cloudflare edge range Discord voice uses
-    /// (19294-19344) and the older range (50000-50099). Empty means no extra
-    /// UDP ports beyond QUIC blocking.
+    /// (19294-19344) and the older range (50000-50099). Voice on any other
+    /// port is still recognised by its DTLS/STUN/RTP payload. Empty means no
+    /// extra UDP ports beyond QUIC blocking.
     pub udp_ports: Vec<u16>,
-    /// Automatically detect a blocked UDP path (voice/game traffic sent with no
-    /// reply) and drop further outbound UDP to it, forcing the application to
-    /// fall back to TCP where the ClientHello desynchronisation can help. This
-    /// only triggers when a flow gets no response within the stall window, so a
-    /// working UDP path is never touched.
+    /// Detect a stalled UDP path (voice/game traffic sent with no reply) and
+    /// report it in the log. The flow is never dropped: games and voice have no
+    /// TCP fallback, and dropping UDP kills the connection instead of helping.
+    /// A working UDP path is never reported.
     pub auto_block_stalled_udp: bool,
     /// UDP destination ports used by games (Steam, Xbox, Source/Source2, Unreal,
     /// Minecraft Bedrock, Blizzard, ...). Tracked with the fast stall threshold;

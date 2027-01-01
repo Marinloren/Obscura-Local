@@ -1,6 +1,6 @@
 //! DPI engine: orchestration, statistics and the auto-probe selector.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -56,7 +56,9 @@ pub struct EngineConfig {
     pub per_host: bool,
     /// UDP destination ports to intercept for voice/video apps (Discord, etc.).
     pub udp_ports: Vec<u16>,
-    /// Auto-detect a blocked UDP path and drop further outbound UDP to it.
+    /// Detect a stalled UDP path (outbound traffic with no reply) and report it
+    /// in the log. UDP is never dropped for a stalled flow: games and voice
+    /// have no TCP fallback.
     pub auto_block_stalled_udp: bool,
     /// UDP destination ports used by games (Steam, Xbox, Source, Unreal, ...).
     /// Treated like voice ports for stalled-path detection, but a lower-priority
@@ -98,13 +100,13 @@ impl EngineConfig {
     ///
     /// Captures outbound TCP (the ClientHello desynchronisation target) plus
     /// outbound QUIC (UDP 443, dropped to force a TCP fallback) and outbound
-    /// voice UDP ports. When stalled-UDP detection is on it also captures the
+    /// voice UDP ports. When stalled-UDP diagnostics are on it also captures the
     /// matching *inbound* UDP replies (source port in the voice range) so the
-    /// engine can tell a blocked voice path from a working one.
+    /// engine can tell a stalled voice path from a working one.
     ///
     /// With `auto_detect_udp` on, all UDP traffic in both directions is captured
-    /// so game and voice flows on any port are seen and a blocked path can be
-    /// detected without a port list; the explicit port lists then only tune the
+    /// so game and voice flows on any port are seen and a stalled path can be
+    /// reported without a port list; the explicit port lists then only tune the
     /// detection thresholds.
     pub fn filter(&self) -> String {
         let tcp = if self.ports.is_empty() {
@@ -223,9 +225,9 @@ pub struct Stats {
     pub client_hellos: u64,
     /// Outgoing QUIC (UDP 443) packets dropped to force a TCP fallback.
     pub quic_blocked: u64,
-    /// Outgoing voice UDP packets dropped because their path was confirmed
-    /// blocked (no reply), forcing the app onto a TCP fallback.
-    pub udp_blocked: u64,
+    /// UDP flows detected as stalled (outbound traffic with no reply). They are
+    /// only reported in the log: UDP is never dropped for them.
+    pub udp_stalled: u64,
     /// Hosts re-probed with the expanded strategy set after a stalled
     /// connection (ClientHello retransmissions with no server answer).
     pub stall_reprobes: u64,
@@ -255,9 +257,9 @@ enum HostState {
 }
 
 /// A UDP flow (remote address:port) seen outbound while waiting for a reply.
-/// Used to detect a blocked voice/game path: outbound packets keep going but
-/// no inbound reply ever arrives, so the port is dropped to force a TCP
-/// fallback.
+/// Used to detect a stalled voice/game path: outbound packets keep going but
+/// no inbound reply ever arrives. A stalled flow is only reported in the log,
+/// never dropped: games and voice have no TCP fallback.
 #[derive(Clone, Debug)]
 struct UdpFlow {
     /// When the first outbound packet of the flow was seen.
@@ -268,10 +270,13 @@ struct UdpFlow {
     outbound_count: u32,
     /// True once an inbound reply from the remote was observed.
     responded: bool,
-    /// True once a stalled voice flow was reported. Voice flows are never
-    /// dropped (no TCP fallback), so the warning is logged once and the flow
-    /// keeps being tracked until an inbound reply arrives.
+    /// True once a stalled flow was reported. The warning is logged once and
+    /// the flow keeps being tracked until an inbound reply arrives.
     warned: bool,
+    /// True when the flow is voice/video: a configured Discord voice port or a
+    /// DTLS/STUN/RTP payload. Used to choose the log message and never to drop
+    /// the flow (voice has no TCP fallback).
+    voice: bool,
 }
 
 /// Retransmission tracking for a ClientHello whose host already has a strategy.
@@ -320,13 +325,8 @@ struct EngineInner {
     /// File where learned host strategies are persisted between runs.
     cache_path: Mutex<Option<PathBuf>>,
     /// Outbound UDP flows awaiting a reply, keyed by "remote_ip:remote_port".
-    /// Drives stalled-UDP (blocked voice/game path) detection.
+    /// Drives stalled-UDP diagnostics and the fake cutoff.
     udp_flows: Mutex<HashMap<String, UdpFlow>>,
-    /// Remote UDP endpoints ("remote_ip:remote_port") confirmed blocked (no
-    /// reply) and now dropped to force the application onto a TCP fallback.
-    /// Keyed by endpoint, not by port: one dead server on a port must not
-    /// break other working flows on the same port (games, STUN, voice).
-    udp_blocked: Mutex<HashSet<String>>,
     /// ClientHello retransmission tracking, keyed by "host|src_port". Used to
     /// detect a stalled connection (server not answering) and re-probe it.
     tcp_stall: Mutex<HashMap<String, TcpStall>>,
@@ -371,7 +371,6 @@ impl Engine {
             stop: Arc::clone(&stop),
             cache_path: Mutex::new(None),
             udp_flows: Mutex::new(HashMap::new()),
-            udp_blocked: Mutex::new(HashSet::new()),
             tcp_stall: Mutex::new(HashMap::new()),
             escalated: Mutex::new(HashMap::new()),
             applied: Mutex::new(HashMap::new()),
@@ -598,14 +597,22 @@ impl EngineInner {
     }
 
     /// Background loop that periodically sweeps passive confirmations until the
-    /// engine is stopped.
+    /// engine is stopped. Sleeps in short slices so `stop()` does not have to
+    /// wait for the full sweep interval.
     fn confirm_loop(self: &Arc<Self>, stop: Arc<AtomicBool>) {
+        let interval = Duration::from_secs(2);
+        let step = Duration::from_millis(100);
+        let mut slept = Duration::ZERO;
         while !stop.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(step);
             if stop.load(Ordering::SeqCst) {
                 break;
             }
-            self.sweep_passive_confirmations(Instant::now());
+            slept += step;
+            if slept >= interval {
+                slept = Duration::ZERO;
+                self.sweep_passive_confirmations(Instant::now());
+            }
         }
     }
 
@@ -685,8 +692,20 @@ impl EngineInner {
                     let _ = std::thread::Builder::new()
                         .name("dpi-probe-late".to_string())
                         .spawn(move || {
-                            let Ok(strategy) = receiver.recv() else {
-                                return;
+                            // Poll the late result with a timeout so the thread
+                            // notices a stop request instead of waiting for the
+                            // background probe to finish.
+                            let strategy = loop {
+                                if inner.stop.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                match receiver.recv_timeout(Duration::from_millis(100)) {
+                                    Ok(strategy) => break strategy,
+                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                        return;
+                                    }
+                                }
                             };
                             if inner.stop.load(Ordering::SeqCst) {
                                 return;
@@ -976,11 +995,11 @@ impl EngineInner {
     }
 
     /// Handle a UDP packet. Returns `true` when the packet was handled and must
-    /// not be passed as-is: QUIC is dropped, outbound UDP to a blocked endpoint
-    /// is dropped, and a voice/game DTLS handshake may be sent as IP fragments.
-    /// Outbound flows are tracked (voice/game ports with a fast threshold, any
-    /// other port with a conservative one) and inbound replies mark them
-    /// answered, so only genuinely dead paths are blocked.
+    /// not be passed as-is: QUIC is dropped and a voice/game DTLS/STUN handshake
+    /// may be sent as IP fragments or preceded by fake QUIC packets. Outbound
+    /// flows are tracked for diagnostics and the fake cutoff; a flow that gets no
+    /// reply is only reported in the log, never dropped: games and voice have no
+    /// TCP fallback, so dropping UDP kills the connection outright.
     fn handle_udp(&self, packet: &Packet, header_len: usize) -> bool {
         let outbound = packet_is_outbound(&packet.addr).unwrap_or(true);
         let Some(udp) = packet::parse_udp(&packet.data, header_len) else {
@@ -994,92 +1013,82 @@ impl EngineInner {
                 self.bump(|stats| stats.quic_blocked += 1);
                 return true;
             }
-            if self.config.auto_block_stalled_udp {
-                // Skip loopback (the local DNS proxy and other local services),
-                // multicast/broadcast (LAN discovery, mDNS: no unicast reply is
-                // ever expected) and well-known service ports.
-                let trackable = udp_remote(packet, true).is_some_and(|(ip, _)| {
-                    !ip.is_loopback()
-                        && !ip.is_multicast()
-                        && !ip.is_unspecified()
-                        && !is_broadcast_like(ip)
-                        && !is_well_known_udp_port(udp.dst_port)
-                });
-                if trackable {
-                    let key = udp_remote(packet, true)
-                        .map(|(ip, port)| format!("{ip}:{port}"))
-                        .unwrap_or_else(|| format!("?:{}", udp.dst_port));
-                    // Already confirmed blocked: keep dropping to force TCP fallback.
-                    if self.is_udp_blocked(&key) {
-                        self.bump(|stats| stats.udp_blocked += 1);
+            // Skip loopback (the local DNS proxy and other local services),
+            // multicast/broadcast (LAN discovery, mDNS: no unicast reply is
+            // ever expected) and well-known service ports.
+            let trackable = udp_remote(packet, true).is_some_and(|(ip, _)| {
+                !ip.is_loopback()
+                    && !ip.is_multicast()
+                    && !ip.is_unspecified()
+                    && !is_broadcast_like(ip)
+                    && !is_well_known_udp_port(udp.dst_port)
+            });
+            if trackable {
+                let key = udp_remote(packet, true)
+                    .map(|(ip, port)| format!("{ip}:{port}"))
+                    .unwrap_or_else(|| format!("?:{}", udp.dst_port));
+                // A voice flow is recognised both by the configured Discord
+                // port ranges and by its payload (DTLS/STUN/RTP). Discord uses
+                // voice ports far outside 50000-50099, and a flow on such a
+                // port must still be treated as voice.
+                let voice = self.is_voice_port(udp.dst_port) || is_voice_payload(payload);
+                let first = !self.udp_flow_seen(&key);
+                if voice && first {
+                    self.logger.info(format!(
+                        "DPI: UDP поток {} → порт {} ({}, {} байт), жду ответ",
+                        key,
+                        udp.dst_port,
+                        udp_packet_kind(payload),
+                        payload.len()
+                    ));
+                }
+                // Number of this outbound packet in the flow: the fake desync
+                // is only applied to the first packets, like zapret's
+                // `--dpi-desync-cutoff`.
+                let packet_number = self.udp_flow_count(&key) + 1;
+                // Register the flow BEFORE any desync: a modified packet
+                // returns early, and if the flow were not recorded every
+                // following packet would look like the first one and be
+                // desynced too.
+                self.note_udp_outbound(&key, udp.dst_port, voice, Instant::now());
+                // Voice handshake (DTLS ClientHello / STUN IP discovery):
+                // the TSPU blocks the first packets of a voice flow to the
+                // Cloudflare edge (104.29.x.x:19294-19344). Two ways around:
+                //  * fake: a benign QUIC Initial is sent first, so the
+                //    stateful DPI classifies the flow as QUIC and lets the
+                //    real handshake through (zapret's Discord fix);
+                //  * ipfrag: split the handshake into IP fragments a DPI
+                //    without IP reassembly cannot see.
+                if is_udp_handshake(payload) {
+                    let faked = self.config.udp_fake
+                        && packet_number <= UDP_FAKE_CUTOFF
+                        && self.send_udp_fakes(packet);
+                    if faked {
+                        self.pass(packet);
                         return true;
                     }
-                    let voice = self.is_tracked_port(udp.dst_port);
-                    let first = !self.udp_flow_seen(&key);
-                    if voice && first {
-                        self.logger.info(format!(
-                            "DPI: UDP поток {} → порт {} ({}, {} байт), жду ответ",
-                            key,
-                            udp.dst_port,
-                            udp_packet_kind(payload),
-                            payload.len()
-                        ));
-                    }
-                    // Number of this outbound packet in the flow: the fake
-                    // desync is only applied to the first packets, like
-                    // zapret's `--dpi-desync-cutoff`.
-                    let packet_number = self.udp_flow_count(&key) + 1;
-                    // Register the flow BEFORE any desync: a modified packet
-                    // returns early, and if the flow were not recorded every
-                    // following packet would look like the first one and be
-                    // desynced too.
-                    self.note_udp_outbound(&key, udp.dst_port, Instant::now());
-                    if self.is_udp_blocked(&key) {
-                        self.bump(|stats| stats.udp_blocked += 1);
-                        return true;
-                    }
-                    // Voice handshake (DTLS ClientHello / STUN IP discovery):
-                    // the TSPU blocks the first packets of a voice flow to the
-                    // Cloudflare edge (104.29.x.x:19294-19344). Two ways around:
-                    //  * fake: a benign QUIC Initial is sent first, so the
-                    //    stateful DPI classifies the flow as QUIC and lets the
-                    //    real handshake through (zapret's Discord fix);
-                    //  * ipfrag: split the handshake into IP fragments a DPI
-                    //    without IP reassembly cannot see.
-                    if is_udp_handshake(payload) {
-                        let faked = self.config.udp_fake
-                            && packet_number <= UDP_FAKE_CUTOFF
-                            && self.send_udp_fakes(packet);
-                        if faked {
-                            self.pass(packet);
+                    if self.config.udp_ipfrag {
+                        if let Some(fragments) =
+                            packet::ip_fragments(&packet.data, UDP_FRAG_PAYLOAD)
+                        {
+                            self.send_fragments(packet, &fragments);
                             return true;
-                        }
-                        if self.config.udp_ipfrag {
-                            if let Some(fragments) =
-                                packet::ip_fragments(&packet.data, UDP_FRAG_PAYLOAD)
-                            {
-                                self.send_fragments(packet, &fragments);
-                                return true;
-                            }
                         }
                     }
                 }
             }
             return false;
         }
-        // Inbound: an answer from the remote marks that flow as alive so it is
-        // never blocked. Works for any tracked flow (voice, game or auto).
-        if self.config.auto_block_stalled_udp {
-            if let Some((ip, port)) = udp_remote(packet, false) {
-                let key = format!("{ip}:{port}");
-                if self.note_udp_inbound(&key) && self.is_tracked_port(port) {
-                    self.logger.info(format!(
-                        "DPI: UDP поток {} — получен ответ ({}, {} байт), путь рабочий",
-                        key,
-                        udp_packet_kind(payload),
-                        payload.len()
-                    ));
-                }
+        // Inbound: an answer from the remote marks that flow as alive.
+        if let Some((ip, port)) = udp_remote(packet, false) {
+            let key = format!("{ip}:{port}");
+            if self.note_udp_inbound(&key) && self.is_tracked_port(port) {
+                self.logger.info(format!(
+                    "DPI: UDP поток {} — получен ответ ({}, {} байт), путь рабочий",
+                    key,
+                    udp_packet_kind(payload),
+                    payload.len()
+                ));
             }
         }
         false
@@ -1118,26 +1127,17 @@ impl EngineInner {
         self.is_voice_port(port) || self.is_game_port(port)
     }
 
-    /// Whether the UDP endpoint ("remote_ip:remote_port") was confirmed blocked
-    /// (no reply) and is now dropped.
-    fn is_udp_blocked(&self, key: &str) -> bool {
-        self.udp_blocked
-            .lock()
-            .map(|set| set.contains(key))
-            .unwrap_or(false)
-    }
-
-    /// Record an outbound UDP packet and sweep for stalled flows. A flow with no
-    /// reply within its threshold is treated as a blocked path: its remote
-    /// endpoint is added to the drop list and the reason logged, so the
-    /// application falls back to TCP. Only the dead endpoint is dropped, not the
-    /// whole port, so other working servers on the same port keep working.
-    /// Explicit voice/game ports use [`UDP_STALL_TIMEOUT_SECS`] and two packets;
-    /// auto-detected ports use [`UDP_AUTO_TIMEOUT_SECS`] and more packets, so
-    /// transient loss on an unknown port is not mistaken for a block.
-    fn note_udp_outbound(&self, key: &str, dst_port: u16, now: Instant) {
-        let mut stalled_keys = Vec::new();
+    /// Record an outbound UDP packet and, when stalled-path detection is on,
+    /// report flows that get no reply. A stalled flow is never dropped: games
+    /// and voice have no TCP fallback, so dropping UDP only kills the
+    /// connection (that is what made games fail to connect and Discord voice
+    /// jump to 5000 ms after the handshake). Explicit voice/game ports use
+    /// [`UDP_STALL_TIMEOUT_SECS`] and two packets; auto-detected ports use
+    /// [`UDP_AUTO_TIMEOUT_SECS`] and more packets, so transient loss on an
+    /// unknown port is not mistaken for a block.
+    fn note_udp_outbound(&self, key: &str, dst_port: u16, voice_payload: bool, now: Instant) {
         let mut voice_warned = Vec::new();
+        let mut game_warned = Vec::new();
         {
             let mut flows = match self.udp_flows.lock() {
                 Ok(flows) => flows,
@@ -1161,10 +1161,16 @@ impl EngineInner {
                 outbound_count: 0,
                 responded: false,
                 warned: false,
+                voice: false,
             });
             entry.last_out = now;
             entry.outbound_count = entry.outbound_count.saturating_add(1);
-            let mut remove = Vec::new();
+            if voice_payload || self.is_voice_port(dst_port) {
+                entry.voice = true;
+            }
+            if !self.config.auto_block_stalled_udp {
+                return;
+            }
             for (flow_key, flow) in flows.iter_mut() {
                 if flow.responded || flow.warned {
                     continue;
@@ -1184,20 +1190,18 @@ impl EngineInner {
                     continue;
                 }
                 if now.saturating_duration_since(flow.first_out) >= Duration::from_secs(timeout) {
-                    if self.is_voice_port(port) {
-                        // Voice ports have no TCP fallback: never drop them,
-                        // just report once and keep tracking for a reply.
-                        flow.warned = true;
+                    flow.warned = true;
+                    if flow.voice {
                         voice_warned.push(flow_key.clone());
                     } else {
-                        stalled_keys.push(flow_key.clone());
-                        remove.push(flow_key.clone());
+                        game_warned.push(flow_key.clone());
                     }
                 }
             }
-            for flow_key in remove {
-                flows.remove(&flow_key);
-            }
+        }
+        let stalled = voice_warned.len() + game_warned.len();
+        if stalled > 0 {
+            self.bump(|stats| stats.udp_stalled += stalled as u64);
         }
         if !voice_warned.is_empty() {
             self.logger.warn(format!(
@@ -1205,21 +1209,12 @@ impl EngineInner {
                 voice_warned.join(", ")
             ));
         }
-        if stalled_keys.is_empty() {
-            return;
+        if !game_warned.is_empty() {
+            self.logger.warn(format!(
+                "DPI: UDP-поток(ы) {} — нет ответа (блокировка), UDP не дропаю: у игр и приложений нет TCP-фолбэка, дроп только убил бы соединение",
+                game_warned.join(", ")
+            ));
         }
-        // Non-voice flows (games, etc.): drop the dead endpoint so the
-        // application falls back to TCP, where the ClientHello desync works.
-        if let Ok(mut blocked) = self.udp_blocked.lock() {
-            for key in &stalled_keys {
-                blocked.insert(key.clone());
-            }
-        }
-        self.logger.warn(format!(
-            "DPI: UDP-поток(ы) {} — нет ответа (блокировка), исходящий UDP дропается, приложение перейдёт на TCP",
-            stalled_keys.join(", ")
-        ));
-        let _ = dst_port;
     }
 
     /// Mark a flow as answered by an inbound reply so it is never blocked.
@@ -1887,13 +1882,15 @@ const BADSEQ_SHIFT: i32 = -0x1000_0000;
 /// signal that the server is not answering rather than merely slow.
 const TCP_STALL_RETRANSMISSIONS: u32 = 2;
 
-/// Seconds an outbound voice UDP flow may go without a reply before its port is
-/// treated as blocked and dropped to force a TCP fallback.
+/// Seconds an outbound voice UDP flow may go without a reply before it is
+/// reported as stalled in the log. It is never dropped: voice has no TCP
+/// fallback.
 const UDP_STALL_TIMEOUT_SECS: u64 = 4;
 
 /// Auto-detected UDP flows (ports outside the explicit voice/game lists) use a
 /// more conservative threshold than known voice/game ports, so a transient loss
-/// on an unknown port is not mistaken for a blocked path.
+/// on an unknown port is not mistaken for a blocked path. Detection is
+/// diagnostic only; UDP is never dropped for a stalled flow.
 const UDP_AUTO_TIMEOUT_SECS: u64 = 6;
 const UDP_AUTO_MIN_PACKETS: u32 = 4;
 
@@ -1980,6 +1977,20 @@ fn is_udp_handshake(payload: &[u8]) -> bool {
     let dtls = payload[0] == 0x16 && payload[1] == 0xfe;
     let stun = (payload[0] == 0x00 || payload[0] == 0x01) && payload[1] == 0x01;
     dtls || stun
+}
+
+/// Whether a UDP payload looks like voice/video media or its handshake:
+/// DTLS, STUN or RTP (version 2). Discord voice uses ports far outside the
+/// configured 50000-50099 range, so the payload is the reliable signal that a
+/// flow is voice and must never be treated as a game flow.
+fn is_voice_payload(payload: &[u8]) -> bool {
+    if payload.len() < 2 {
+        return false;
+    }
+    let dtls = payload[0] == 0x16 && payload[1] == 0xfe;
+    let stun = (payload[0] == 0x00 || payload[0] == 0x01) && payload[1] == 0x01;
+    let rtp = payload[0] & 0xc0 == 0x80 && payload.len() >= 12;
+    dtls || stun || rtp
 }
 
 /// A QUIC v1 Initial-looking datagram used as the fake payload for the UDP
@@ -2185,7 +2196,7 @@ impl Backend for NullBackend {
     fn shutdown(&self) {}
 }
 
-/// Controller that owns the engine thread.
+/// Controller that owns the engine thread and its background helpers.
 pub struct DpiController {
     running: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
@@ -2193,6 +2204,7 @@ pub struct DpiController {
     stats: Arc<Mutex<Stats>>,
     backend: Option<Arc<dyn Backend>>,
     handle: Option<JoinHandle<()>>,
+    confirm_handle: Option<JoinHandle<()>>,
     monitor_handle: Option<JoinHandle<()>>,
     strategy: Strategy,
     last_error: Option<String>,
@@ -2281,9 +2293,10 @@ impl DpiController {
         // is confirmed from real traffic even when the active probe cannot verify
         // it (the probe's own ClientHello may be fingerprint-blocked by the DPI).
         let stop_confirm = Arc::clone(&stop);
-        let _ = std::thread::Builder::new()
+        let confirm_handle = std::thread::Builder::new()
             .name("dpi-confirm".to_string())
-            .spawn(move || inner_for_confirm.confirm_loop(stop_confirm));
+            .spawn(move || inner_for_confirm.confirm_loop(stop_confirm))
+            .ok();
 
         let monitor_handle = if smart {
             spawn_monitor(
@@ -2308,13 +2321,21 @@ impl DpiController {
             stats,
             backend: Some(backend),
             handle: Some(handle),
+            confirm_handle,
             monitor_handle,
             strategy,
             last_error: None,
         })
     }
 
-    /// Stop the engine and wait for the thread to finish.
+    /// Stop the engine and wait for its threads to finish.
+    ///
+    /// The engine thread is woken via `WinDivertShutdown`; if it does not exit
+    /// promptly the capture handle is closed, which also unblocks `recv`. The
+    /// confirmation loop wakes every 100 ms. The monitor may be in the middle
+    /// of a TLS probe (up to `probe_timeout_ms`), so it is given a short grace
+    /// period and then detached: it checks the stop flag before using any
+    /// result.
     pub fn stop(&mut self) {
         self.running.store(true, Ordering::SeqCst);
         let backend = self.backend.take();
@@ -2322,6 +2343,18 @@ impl DpiController {
             backend.shutdown();
         }
         if let Some(handle) = self.handle.take() {
+            // Give the engine thread a moment to notice the shutdown; closing
+            // the handle guarantees `recv` returns even if the shutdown call
+            // was a no-op.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !handle.is_finished() {
+                if let Some(backend) = &backend {
+                    backend.close();
+                }
+            }
             let _ = handle.join();
         }
         // Close the capture handle after the engine thread is joined. Probe
@@ -2331,9 +2364,35 @@ impl DpiController {
         if let Some(backend) = backend {
             backend.close();
         }
-        // The monitor notices the stop flag within 500 ms; detaching avoids
-        // blocking the UI while it may still be finishing a probe.
-        self.monitor_handle = None;
+        if let Some(handle) = self.confirm_handle.take() {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
+        if let Some(handle) = self.monitor_handle.take() {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+            // Otherwise the monitor is still inside a probe: it checks the
+            // stop flag before acting and exits on its own.
+        }
+    }
+
+    /// Whether any engine background thread is still alive. Used by the exit
+    /// path to verify that the bypass really released everything.
+    pub fn has_live_threads(&self) -> bool {
+        let alive = |handle: &Option<JoinHandle<()>>| {
+            handle.as_ref().is_some_and(|handle| !handle.is_finished())
+        };
+        alive(&self.handle) || alive(&self.confirm_handle) || alive(&self.monitor_handle)
     }
 
     pub fn is_running(&self) -> bool {
@@ -2383,8 +2442,8 @@ fn spawn_monitor(
                 if stop.load(Ordering::SeqCst) {
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(500));
-                slept += 500;
+                std::thread::sleep(Duration::from_millis(100));
+                slept += 100;
             }
             if stop.load(Ordering::SeqCst) {
                 return;
@@ -3063,17 +3122,17 @@ mod tests {
             probe::new_probe_ports(),
         );
         // Two outbound voice packets ten seconds apart with no reply: the flow
-        // is stalled, but voice ports have no TCP fallback, so the endpoint
-        // must NOT be blocked: dropping it would kill the voice chat for good.
+        // is stalled and reported, but voice has no TCP fallback, so the
+        // endpoint must NOT be dropped: dropping it would kill the voice chat.
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_secs(10);
         engine
             .inner
-            .note_udp_outbound("104.29.154.0:19321", 19321, t0);
+            .note_udp_outbound("104.29.154.0:19321", 19321, false, t0);
         engine
             .inner
-            .note_udp_outbound("104.29.154.0:19321", 19321, t1);
-        assert!(!engine.inner.is_udp_blocked("104.29.154.0:19321"));
+            .note_udp_outbound("104.29.154.0:19321", 19321, false, t1);
+        assert_eq!(stats.lock().unwrap().udp_stalled, 1);
 
         // A further outbound packet to the stalled voice endpoint is still sent.
         let packet = udp_packet(52000, 19321, &[0x80, 0x60, 0x00, 0x01, 0xde, 0xad]);
@@ -3082,16 +3141,16 @@ mod tests {
             addr: addr_with_direction(true),
         });
         assert_eq!(backend.sent_packets(), vec![packet]);
-        assert_eq!(stats.lock().unwrap().udp_blocked, 0);
     }
 
     #[test]
-    fn voice_udp_reply_prevents_blocking() {
+    fn voice_udp_reply_marks_flow_answered() {
         let backend = RecordingBackend::new();
+        let stats = Arc::new(Mutex::new(Stats::default()));
         let engine = Engine::new(
             EngineConfig::from(&config(), Strategy::new(StrategyKind::Fake)),
             Arc::clone(&backend) as Arc<dyn Backend>,
-            Arc::new(Mutex::new(Stats::default())),
+            Arc::clone(&stats),
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(true)),
             Logger::new(16),
@@ -3099,20 +3158,28 @@ mod tests {
         );
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_secs(10);
-        engine.inner.note_udp_outbound("142.251.157.4:50001", 50001, t0);
-        // An inbound reply marks the flow answered, so it is never blocked.
+        engine
+            .inner
+            .note_udp_outbound("142.251.157.4:50001", 50001, false, t0);
+        // An inbound reply marks the flow answered, so it is never reported as
+        // stalled even though the next packet is far past the timeout.
         engine.inner.note_udp_inbound("142.251.157.4:50001");
-        engine.inner.note_udp_outbound("142.251.157.4:50001", 50001, t1);
-        assert!(!engine.inner.is_udp_blocked("142.251.157.4:50001"));
+        engine
+            .inner
+            .note_udp_outbound("142.251.157.4:50001", 50001, false, t1);
+        assert_eq!(stats.lock().unwrap().udp_stalled, 0);
+        let flows = engine.inner.udp_flows.lock().unwrap();
+        assert!(flows.get("142.251.157.4:50001").unwrap().responded);
     }
 
     #[test]
-    fn game_udp_auto_detected_and_blocked() {
+    fn game_udp_stalled_is_reported_but_not_dropped() {
         let backend = RecordingBackend::new();
+        let stats = Arc::new(Mutex::new(Stats::default()));
         let engine = Engine::new(
             EngineConfig::from(&config(), Strategy::new(StrategyKind::Fake)),
             Arc::clone(&backend) as Arc<dyn Backend>,
-            Arc::new(Mutex::new(Stats::default())),
+            Arc::clone(&stats),
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(true)),
             Logger::new(16),
@@ -3120,27 +3187,40 @@ mod tests {
         );
         // Port 60000 is in neither the voice nor the game list: it is an
         // auto-detected flow and uses the conservative threshold (4 packets,
-        // 6 s). Fewer packets than that never block, even after a long time.
+        // 6 s). Fewer packets than that are never reported.
         let t0 = Instant::now();
-        engine.inner.note_udp_outbound("203.0.113.7:60000", 60000, t0);
-        engine.inner.note_udp_outbound("203.0.113.7:60000", 60000, t0 + Duration::from_secs(2));
-        engine.inner.note_udp_outbound("203.0.113.7:60000", 60000, t0 + Duration::from_secs(4));
-        assert!(
-            !engine.inner.is_udp_blocked("203.0.113.7:60000"),
-            "3 packets must not block"
-        );
-        // The fourth packet past the timeout blocks the endpoint.
-        engine.inner.note_udp_outbound("203.0.113.7:60000", 60000, t0 + Duration::from_secs(7));
-        assert!(engine.inner.is_udp_blocked("203.0.113.7:60000"));
+        engine
+            .inner
+            .note_udp_outbound("203.0.113.7:60000", 60000, false, t0);
+        engine
+            .inner
+            .note_udp_outbound("203.0.113.7:60000", 60000, false, t0 + Duration::from_secs(2));
+        engine
+            .inner
+            .note_udp_outbound("203.0.113.7:60000", 60000, false, t0 + Duration::from_secs(4));
+        assert_eq!(stats.lock().unwrap().udp_stalled, 0, "3 packets must not report");
+        // The fourth packet past the timeout reports the stalled flow, but the
+        // packet itself must still be sent: games have no TCP fallback.
+        engine
+            .inner
+            .note_udp_outbound("203.0.113.7:60000", 60000, false, t0 + Duration::from_secs(7));
+        assert_eq!(stats.lock().unwrap().udp_stalled, 1);
+        let packet = udp_packet(52000, 60000, &[0x55, 0xaa, 0x01, 0x02]);
+        engine.inner.process(&Packet {
+            data: packet.clone(),
+            addr: addr_with_direction(true),
+        });
+        assert_eq!(backend.sent_packets(), vec![packet], "game UDP must pass");
     }
 
     #[test]
-    fn udp_block_targets_only_the_dead_endpoint() {
+    fn stalled_udp_report_is_per_endpoint() {
         let backend = RecordingBackend::new();
+        let stats = Arc::new(Mutex::new(Stats::default()));
         let engine = Engine::new(
             EngineConfig::from(&config(), Strategy::new(StrategyKind::Fake)),
             Arc::clone(&backend) as Arc<dyn Backend>,
-            Arc::new(Mutex::new(Stats::default())),
+            Arc::clone(&stats),
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(true)),
             Logger::new(16),
@@ -3149,15 +3229,29 @@ mod tests {
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_secs(10);
         // One game server on port 27015 answers, another on the same port is dead.
-        engine.inner.note_udp_outbound("198.51.100.10:27015", 27015, t0);
+        engine
+            .inner
+            .note_udp_outbound("198.51.100.10:27015", 27015, false, t0);
         engine.inner.note_udp_inbound("198.51.100.10:27015");
-        engine.inner.note_udp_outbound("203.0.113.20:27015", 27015, t0);
-        engine.inner.note_udp_outbound("203.0.113.20:27015", 27015, t1);
-        engine.inner.note_udp_outbound("203.0.113.20:27015", 27015, t1);
-        engine.inner.note_udp_outbound("203.0.113.20:27015", 27015, t1);
-        engine.inner.note_udp_outbound("203.0.113.20:27015", 27015, t1);
-        assert!(engine.inner.is_udp_blocked("203.0.113.20:27015"));
-        assert!(!engine.inner.is_udp_blocked("198.51.100.10:27015"));
+        engine
+            .inner
+            .note_udp_outbound("198.51.100.10:27015", 27015, false, t1);
+        engine
+            .inner
+            .note_udp_outbound("203.0.113.20:27015", 27015, false, t0);
+        for _ in 0..4 {
+            engine
+                .inner
+                .note_udp_outbound("203.0.113.20:27015", 27015, false, t1);
+        }
+        assert_eq!(
+            stats.lock().unwrap().udp_stalled,
+            1,
+            "only the dead endpoint is reported"
+        );
+        let flows = engine.inner.udp_flows.lock().unwrap();
+        assert!(flows.get("203.0.113.20:27015").unwrap().warned);
+        assert!(!flows.get("198.51.100.10:27015").unwrap().warned);
     }
 
     #[test]
@@ -3180,7 +3274,7 @@ mod tests {
         };
         assert!(!engine.inner.handle_udp(&packet, 20));
         assert!(engine.inner.udp_flows.lock().unwrap().is_empty());
-        assert!(!engine.inner.is_udp_blocked("142.251.157.4:53"));
+        assert!(!engine.inner.udp_flow_seen("142.251.157.4:53"));
     }
 
     #[test]
@@ -3203,7 +3297,7 @@ mod tests {
         };
         assert!(!engine.inner.handle_udp(&packet, 20));
         assert!(engine.inner.udp_flows.lock().unwrap().is_empty());
-        assert!(!engine.inner.is_udp_blocked("142.251.157.4:3478"));
+        assert!(!engine.inner.udp_flow_seen("142.251.157.4:3478"));
     }
 
     #[test]
@@ -4746,5 +4840,73 @@ mod tests {
             28 + payload.len(),
             "the last packet is the real handshake without fakes"
         );
+    }
+
+    #[test]
+    fn voice_payload_classification() {
+        assert!(is_voice_payload(&[0x16, 0xfe, 0xfd, 0x00]), "DTLS");
+        assert!(is_voice_payload(&[0x00, 0x01, 0x00, 0x00]), "STUN");
+        assert!(
+            is_voice_payload(&[0x80, 0x60, 0x00, 0x01, 0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 0]),
+            "RTP"
+        );
+        assert!(!is_voice_payload(&[0x55; 16]), "plain game data");
+        assert!(!is_voice_payload(&[0x16]), "too short");
+    }
+
+    #[test]
+    fn voice_on_unlisted_port_is_recognised_by_payload() {
+        let backend = RecordingBackend::new();
+        let engine = engine_with_udp(
+            Strategy::new(StrategyKind::FakeBadseqSplit),
+            &backend,
+            false,
+            false,
+        );
+        // Port 52000 is outside the configured 50000-50099 range, but a STUN
+        // packet still marks the flow as voice, so it is never treated as a
+        // game flow.
+        let mut discovery = vec![0x00u8, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42];
+        discovery.extend_from_slice(&[0x11u8; 32]);
+        let packet = udp_packet(52000, 52000, &discovery);
+        engine.inner.process(&Packet {
+            data: packet,
+            addr: addr_with_direction(true),
+        });
+        let flows = engine.inner.udp_flows.lock().unwrap();
+        let flow = flows.get("142.251.157.4:52000").expect("flow tracked");
+        assert!(flow.voice, "STUN payload marks the flow as voice");
+    }
+
+    #[test]
+    fn udp_fake_works_when_stalled_detection_is_off() {
+        let backend = RecordingBackend::new();
+        let mut dpi = config();
+        dpi.udp_fake = true;
+        dpi.udp_ipfrag = false;
+        dpi.auto_block_stalled_udp = false;
+        let engine = Engine::new(
+            EngineConfig::from(&dpi, Strategy::new(StrategyKind::FakeBadseqSplit)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::new(Mutex::new(Stats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        let mut payload = vec![0x16u8, 0xfe, 0xfd, 0x00];
+        payload.extend_from_slice(&[0x01u8; 60]);
+        let original = udp_packet(52000, 19321, &payload);
+        engine.inner.process(&Packet {
+            data: original.clone(),
+            addr: addr_with_direction(true),
+        });
+        let sent = backend.sent_packets();
+        assert_eq!(
+            sent.len(),
+            UDP_FAKE_REPEATS + 1,
+            "the voice fake must work independently of stalled detection"
+        );
+        assert_eq!(sent.last().unwrap(), &original);
     }
 }

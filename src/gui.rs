@@ -391,12 +391,19 @@ impl ObscuraApp {
 
     fn stop_service(&mut self) {
         if let Some(handle) = self.running.take() {
-            handle.stop();
-            self.status = "Остановка…".to_string();
-            self.logger.info("service stop requested");
+            let stopped = handle.stop_and_wait(Duration::from_secs(2));
+            if stopped {
+                self.status = "Служба остановлена".to_string();
+                self.logger.info("DNS service stopped");
+            } else {
+                self.status = "Остановка…".to_string();
+                self.logger
+                    .warn("DNS service did not confirm stop within 2 s");
+            }
         }
         if let Some(mut watchdog) = self.watchdog.take() {
             watchdog.stop();
+            self.logger.info("watchdog stopped");
         }
     }
 
@@ -790,9 +797,15 @@ impl ObscuraApp {
         }
         if let Some(mut controller) = self.dpi.take() {
             controller.stop();
+            if controller.has_live_threads() {
+                self.logger.warn(
+                    "DPI: фоновый поток движка ещё завершается (проба в процессе), он остановится сам",
+                );
+            } else {
+                self.logger.info("DPI engine stopped: все потоки движка завершены");
+            }
             self.dpi_message = "Движок остановлен".to_string();
             self.status = "Обход DPI остановлен".to_string();
-            self.logger.info("DPI engine stopped");
             self.logger.info(
                 "DPI: перехват снят; уже открытые соединения браузера могут жить до перезапуска — закройте браузер или вкладки",
             );
@@ -895,9 +908,44 @@ impl ObscuraApp {
                 let _ = manager.restore();
             }
         }
+        // Stop the tokio runtime (pending diagnostics/service tasks) and remove
+        // the tray icon, then verify that nothing is left running in the
+        // background before terminating the process.
+        self.shutdown_background();
+        self.verify_background_stopped();
         // All resources are released; exit the process directly, like eframe
         // itself does on a normal window close.
         std::process::exit(0);
+    }
+
+    /// Stop the tokio runtime and drop the tray icon, so no background task or
+    /// notification-area icon survives the exit.
+    fn shutdown_background(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(Duration::from_millis(500));
+        }
+        if self.tray.take().is_some() {
+            self.logger.info("Трей: иконка удалена");
+        }
+    }
+
+    /// Check that every background component is stopped and log the result.
+    /// Returns `true` when nothing is left running.
+    fn verify_background_stopped(&self) -> bool {
+        let dpi_alive = self.dpi.is_some() || self.dpi_busy;
+        let service_alive = self.running.is_some();
+        let watchdog_alive = self.watchdog.is_some();
+        let runtime_alive = self.runtime.is_some();
+        let clean = !dpi_alive && !service_alive && !watchdog_alive && !runtime_alive;
+        if clean {
+            self.logger
+                .info("Проверка завершения: фоновые процессы остановлены, выход");
+        } else {
+            self.logger.warn(format!(
+                "Проверка завершения: остались активными dpi={dpi_alive}, service={service_alive}, watchdog={watchdog_alive}, runtime={runtime_alive}; процесс завершается принудительно"
+            ));
+        }
+        clean
     }
 }
 
@@ -1041,6 +1089,8 @@ impl eframe::App for ObscuraApp {
                 }
             }
         }
+        self.shutdown_background();
+        self.verify_background_stopped();
     }
 }
 
@@ -1135,12 +1185,12 @@ impl ObscuraApp {
                         ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new(format!(
-                                "Прямой доступ: {} · ClientHello: {} · изменено: {} · QUIC: {} · UDP-блок: {} · перепроб: {} · ошибок: {}",
+                                "Прямой доступ: {} · ClientHello: {} · изменено: {} · QUIC: {} · UDP-застой: {} · перепроб: {} · ошибок: {}",
                                 if status.direct_available { "есть" } else { "нет" },
                                 status.stats.client_hellos,
                                 status.stats.packets_modified,
                                 status.stats.quic_blocked,
-                                status.stats.udp_blocked,
+                                status.stats.udp_stalled,
                                 status.stats.stall_reprobes,
                                 status.stats.errors
                             ))
@@ -1585,17 +1635,17 @@ impl ObscuraApp {
               UDP-порты голоса Discord (19294–19344 — Cloudflare edge, и \
               50000–50099) и игр (Steam, Xbox, Unreal и др.); при включённом \
               автодетекте — весь UDP в обе стороны, поэтому игровой/голосовой \
-              поток на любом порту определяется автоматически. \
+              поток на любом порту определяется автоматически. Голос на портах \
+              вне списка распознаётся по DTLS/STUN/RTP. \
               Обход действует на IPv4 и IPv6. Автоматически определяется зависшее \
               соединение: если сервер не отвечает на ClientHello (видео не \
-              грузится), хост перепробуется расширенным набором стратегий; если \
-              игровой UDP-путь не получает ответа, он дропается, и \
-              приложение переходит на TCP-фолбэк (голосовые потоки не дропаются: \
-              у голоса нет TCP-фолбэка). Перед рукопожатием голоса (DTLS \
-              ClientHello / STUN IP-discovery) отправляются фейковые QUIC \
-              Initial-пакеты (udp_fake), чтобы stateful DPI классифицировал поток \
-              как обычный QUIC и пропустил настоящее рукопожатие; как запасной \
-              вариант доступна IP-фрагментация рукопожатия (udp_ipfrag). \
+              грузится), хост перепробуется расширенным набором стратегий. \
+              Застой UDP-пути только пишется в журнал: UDP никогда не дропается, \
+              потому что у игр и голоса нет TCP-фолбэка. Перед рукопожатием \
+              голоса (DTLS ClientHello / STUN IP-discovery) отправляются фейковые \
+              QUIC Initial-пакеты (udp_fake), чтобы stateful DPI классифицировал \
+              поток как обычный QUIC и пропустил настоящее рукопожатие; как \
+              запасной вариант доступна IP-фрагментация рукопожатия (udp_ipfrag). \
               Стратегия, подтверждённая \
               реальным трафиком браузера, сохраняется в кэш автоматически.",
         );

@@ -449,6 +449,29 @@
   and UDP checksums (IPv4 and IPv6).
 - `cargo test`: 200 passed, 0 failed, 1 ignored.
 
+## 1.6.4 — UDP never dropped on stall, voice by payload, clean background shutdown
+- Feedback on 1.6.3: Discord voice connected (35 ms) then jumped to 5000 ms,
+  and games did not connect at all. Root cause: the stalled-UDP "auto-block"
+  still dropped outbound UDP for non-voice ports after 2 packets / 4 s and
+  remembered the endpoint in `udp_blocked` for the whole run. Games have no TCP
+  fallback (connection dies), and Discord voice on ports outside
+  `udp_ports` (Discord uses 50000-65535, the list only covered 50000-50099)
+  was treated as a game flow: the handshake passed, then the media flow was
+  dropped and latency jumped to 5000 ms.
+- Stalled-UDP detection is now diagnostic only: a flow with no reply logs a
+  warning and is counted in `stats.udp_stalled` (GUI «UDP-застой»); UDP is
+  never dropped for a stalled flow. The permanent `udp_blocked` set is gone.
+- Voice is recognised by payload (DTLS/STUN/RTP) in addition to the configured
+  ports, so a voice flow on any port is never mistaken for a game flow.
+- `udp_fake` / `udp_ipfrag` are applied independently of `auto_block_stalled_udp`
+  (voice desync works even when stall detection is off).
+- Clean exit: `DpiController` tracks and joins the engine, confirmation and
+  monitor threads (monitor gets a short grace period and exits on its own if a
+  probe is in flight); `Running::stop_and_wait` waits for the DNS service task
+  to finish; `quit()` shuts down the tokio runtime, removes the tray icon and
+  runs `verify_background_stopped()`, logging whether anything is still alive.
+- `cargo test`: 204 passed, 0 failed, 1 ignored.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.

@@ -9,7 +9,7 @@ use crate::validation;
 use anyhow::Result;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -541,12 +541,16 @@ async fn serve_connection(mut stream: TcpStream, service: &Service) -> Result<()
     Ok(())
 }
 
+/// Completion flag shared by the DNS service task and its controller.
+type DoneFlag = Arc<(StdMutex<bool>, Condvar)>;
+
 /// Control surface used by the GUI and the CLI.
 #[derive(Clone)]
 pub struct Running {
     pub metrics: Arc<Metrics>,
     status_rx: watch::Receiver<StartResult>,
     stop_tx: watch::Sender<bool>,
+    done: DoneFlag,
 }
 
 impl Running {
@@ -558,15 +562,22 @@ impl Running {
         let shared = metrics.clone();
         let config = config.clone();
         let log = log.clone();
+        let done: DoneFlag = Arc::new((StdMutex::new(false), Condvar::new()));
+        let done_task = Arc::clone(&done);
         runtime.spawn(async move {
             if let Err(error) = run(&config, log.clone(), stop_rx, status_tx, shared).await {
                 log.error(format!("DNS service stopped: {error}"));
             }
+            if let Ok(mut finished) = done_task.0.lock() {
+                *finished = true;
+            }
+            done_task.1.notify_all();
         });
         Ok(Self {
             metrics,
             status_rx,
             stop_tx,
+            done,
         })
     }
 
@@ -579,7 +590,52 @@ impl Running {
         let _ = self.stop_tx.send(true);
     }
 
+    /// Stop the service and wait until its task has finished, or the timeout
+    /// expires. Returns `true` when the task reported completion.
+    pub fn stop_and_wait(&self, timeout: Duration) -> bool {
+        self.stop();
+        let (lock, ready) = &*self.done;
+        let Ok(finished) = lock.lock() else {
+            return false;
+        };
+        let Ok((finished, _)) = ready.wait_timeout_while(finished, timeout, |done| !*done)
+        else {
+            return false;
+        };
+        *finished
+    }
+
     pub fn metrics_snapshot(&self) -> MetricsSnapshot {
         self.metrics.snapshot()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_stop_and_wait_confirms_task_completion() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mut config = Config::default();
+        config.server.bind = "127.0.0.1:0".to_string();
+        config.server.tcp_enabled = false;
+        let running = Running::spawn(&runtime, &config, Logger::new(8)).expect("spawn");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && running.status().is_err() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            running.status().is_ok(),
+            "service must bind: {:?}",
+            running.status()
+        );
+        assert!(
+            running.stop_and_wait(Duration::from_secs(2)),
+            "stop_and_wait must observe the task finishing"
+        );
     }
 }
