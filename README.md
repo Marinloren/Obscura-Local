@@ -1,3 +1,8 @@
+﻿﻿﻿﻿﻿<p align="center">
+  <a href="https://pay.cloudtips.ru/p/6d23943c" title="Поддержать проект на CloudTips">
+    <img src="https://img.shields.io/badge/%E2%9D%A4%EF%B8%8F%20%D0%9F%D0%BE%D0%B4%D0%B4%D0%B5%D1%80%D0%B6%D0%B0%D1%82%D1%8C%20%D0%BF%D1%80%D0%BE%D0%B5%D0%BA%D1%82-CloudTips-FF5E5B?style=for-the-badge" alt="Поддержать проект на CloudTips">
+  </a>
+</p>
 # Obscura Local 1.6.3
 
 Локальный DNS-прокси с шифрованным апстримом (DoH/DoT), кэшем с учётом
