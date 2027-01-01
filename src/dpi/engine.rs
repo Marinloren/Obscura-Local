@@ -1,6 +1,6 @@
 //! DPI engine: orchestration, statistics and the auto-probe selector.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,6 +45,9 @@ pub trait Backend: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
     pub strategy: Strategy,
+    /// Custom candidate strategies tried first by the auto selector, in order
+    /// (Flowseal/zapret style profiles from `dpi.strategy_candidates`).
+    pub strategy_candidates: Vec<Strategy>,
     pub ports: Vec<u16>,
     pub hosts: Vec<String>,
     pub fake_ttl: u8,
@@ -81,6 +84,14 @@ impl EngineConfig {
     pub fn from(config: &DpiConfig, strategy: Strategy) -> Self {
         Self {
             strategy,
+            strategy_candidates: config
+                .strategy_candidates
+                .iter()
+                .filter_map(|raw| Strategy::parse(raw).ok())
+                .filter(|strategy| {
+                    !matches!(strategy.kind, StrategyKind::Auto | StrategyKind::None)
+                })
+                .collect(),
             ports: config.ports.clone(),
             hosts: config.hosts.clone(),
             fake_ttl: config.fake_ttl,
@@ -334,6 +345,10 @@ struct EngineInner {
     /// escalation. A host can be re-escalated after the cooldown, and a
     /// confirmed strategy clears the entry so a later stall probes again.
     escalated: Mutex<HashMap<String, Instant>>,
+    /// Strategies that already failed (stalled) for a host or its base domain.
+    /// Rotation skips them so a stalled host moves through the profile instead
+    /// of retrying the same technique forever (Flowseal/zapret style cycling).
+    rotation_failed: Mutex<HashMap<String, Vec<Strategy>>>,
     /// Strategy applied to real traffic per host, with the time it was first
     /// applied. A strategy that keeps the connection stable (no stall) for the
     /// passive-confirmation window is confirmed and cached, even when the active
@@ -373,6 +388,7 @@ impl Engine {
             udp_flows: Mutex::new(HashMap::new()),
             tcp_stall: Mutex::new(HashMap::new()),
             escalated: Mutex::new(HashMap::new()),
+            rotation_failed: Mutex::new(HashMap::new()),
             applied: Mutex::new(HashMap::new()),
         });
         Self { inner, stop }
@@ -446,23 +462,38 @@ impl EngineInner {
                 // Reuse a strategy proven for the base domain before probing:
                 // all rr*.googlevideo.com hosts, for example, share the strategy
                 // found for googlevideo.com instead of probing each video host.
-                let shared = base_domain(&key).and_then(|base| {
-                    self.host_cache.lock().ok().and_then(|cache| {
-                        match cache.get(&base) {
+                // If the base domain probe is still running, wait for it instead
+                // of starting a parallel probe for every sibling host (dozens of
+                // TLS connections to the same CDN node make Google throttle the
+                // video and YouTube loads only every other time).
+                let base = base_domain(&key);
+                let mut shared = None;
+                let mut base_probing = false;
+                if let Some(base) = &base {
+                    if let Ok(cache) = self.host_cache.lock() {
+                        match cache.get(base) {
                             Some(HostState::Ready(strategy))
                                 if strategy.kind != StrategyKind::None =>
                             {
-                                Some(*strategy)
+                                shared = Some(*strategy);
                             }
-                            _ => None,
+                            Some(HostState::Probing) => base_probing = true,
+                            _ => {}
                         }
-                    })
-                });
+                    }
+                }
                 if let Some(strategy) = shared {
                     if let Ok(mut cache) = self.host_cache.lock() {
                         cache.insert(key, HostState::Ready(strategy));
                     }
                     return Some(strategy);
+                }
+                if base_probing {
+                    if let Ok(mut cache) = self.host_cache.lock() {
+                        cache.insert(key.clone(), HostState::Probing);
+                    }
+                    self.hold(&key, packet);
+                    return None;
                 }
                 // No cached strategy for this host or its base domain: probe.
                 if let Ok(mut cache) = self.host_cache.lock() {
@@ -477,7 +508,7 @@ impl EngineInner {
                     }
                 }
                 self.hold(&key, packet);
-                self.spawn_probe(key, sni.clone(), false);
+                self.spawn_probe(key, sni.clone());
                 None
             }
         }
@@ -535,13 +566,21 @@ impl EngineInner {
                 escalated.remove(&base);
             }
         }
+        // The confirmed strategy works: start a fresh rotation cycle if the host
+        // stalls again later.
+        if let Ok(mut failed) = self.rotation_failed.lock() {
+            failed.remove(key);
+            if let Some(base) = base_domain(key) {
+                failed.remove(&base);
+            }
+        }
         self.persist_cache();
     }
 
     /// Record the strategy applied to a host's real traffic, with the time it
     /// was first applied. Re-applying the same strategy keeps the original
     /// timer; switching to a different strategy resets it. A stalled host is
-    /// removed by [`escalate_host`](Self::escalate_host) so a failing strategy
+    /// removed by [`rotate_host`](Self::rotate_host) so a failing strategy
     /// is never passively confirmed.
     fn note_applied(&self, key: &str, strategy: Strategy) {
         if strategy.kind == StrategyKind::None || strategy.kind == StrategyKind::Auto {
@@ -654,13 +693,17 @@ impl EngineInner {
     }
 
     /// Run the TLS probe for one host in the background and cache the result.
-    fn spawn_probe(self: &Arc<Self>, key: String, sni: String, escalate: bool) {
+    fn spawn_probe(self: &Arc<Self>, key: String, sni: String) {
         let inner = Arc::clone(self);
         let _ = std::thread::Builder::new()
             .name("dpi-probe".to_string())
             .spawn(move || {
-                let detection = detect_host_strategy(&sni, &inner, escalate);
+                let failed = inner.failed_snapshot(&key);
+                let detection = detect_host_strategy(&sni, &inner, &failed);
                 if inner.stop.load(Ordering::SeqCst) {
+                    if let Some(late) = &detection.late {
+                        late.stop_workers.store(true, Ordering::SeqCst);
+                    }
                     return;
                 }
                 let strategy = detection.strategy;
@@ -677,9 +720,7 @@ impl EngineInner {
                     }
                     inner.remember(&key, strategy);
                 }
-                if let Ok(mut cache) = inner.host_cache.lock() {
-                    cache.insert(key.clone(), HostState::Ready(strategy));
-                }
+                inner.store_host_decision(&key, strategy);
                 // Send the held ClientHello right away instead of waiting for
                 // the next packet (the browser retransmission may be a second
                 // away, and WinDivert does not hold packets forever).
@@ -687,7 +728,7 @@ impl EngineInner {
                 // When no candidate passed within the fast budget, keep
                 // listening: the first strategy that passes later upgrades the
                 // host entry and its base domain.
-                if let Some(receiver) = detection.late {
+                if let Some(late) = detection.late {
                     let inner = Arc::clone(&inner);
                     let _ = std::thread::Builder::new()
                         .name("dpi-probe-late".to_string())
@@ -697,16 +738,21 @@ impl EngineInner {
                             // background probe to finish.
                             let strategy = loop {
                                 if inner.stop.load(Ordering::SeqCst) {
+                                    late.stop_workers.store(true, Ordering::SeqCst);
                                     return;
                                 }
-                                match receiver.recv_timeout(Duration::from_millis(100)) {
+                                match late.receiver.recv_timeout(Duration::from_millis(100)) {
                                     Ok(strategy) => break strategy,
                                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                        late.stop_workers.store(true, Ordering::SeqCst);
                                         return;
                                     }
                                 }
                             };
+                            // A late winner is enough: stop the remaining
+                            // workers before they open more probe connections.
+                            late.stop_workers.store(true, Ordering::SeqCst);
                             if inner.stop.load(Ordering::SeqCst) {
                                 return;
                             }
@@ -723,9 +769,7 @@ impl EngineInner {
                                 }
                             }
                             inner.remember(&key, strategy);
-                            if let Ok(mut cache) = inner.host_cache.lock() {
-                                cache.insert(key.clone(), HostState::Ready(strategy));
-                            }
+                            inner.store_host_decision(&key, strategy);
                             // The fast fallback was already sent and the
                             // browser may still wait for the handshake: replay
                             // the last held ClientHello with the confirmed
@@ -747,6 +791,21 @@ impl EngineInner {
             });
     }
 
+    /// Store the decision for a host. When its base domain is still waiting on
+    /// this probe, share the decision with it so sibling subdomains are
+    /// released instead of starting their own parallel probes.
+    fn store_host_decision(&self, key: &str, strategy: Strategy) {
+        if let Ok(mut cache) = self.host_cache.lock() {
+            cache.insert(key.to_string(), HostState::Ready(strategy));
+            if let Some(base) = base_domain(key) {
+                let base_ready = matches!(cache.get(&base), Some(HostState::Ready(_)));
+                if !base_ready {
+                    cache.insert(base, HostState::Ready(strategy));
+                }
+            }
+        }
+    }
+
     /// Send packets that waited for their host's probe decision, once it is
     /// known.
     fn flush_pending(&self) {
@@ -754,15 +813,28 @@ impl EngineInner {
             let Ok(mut pending) = self.pending.lock() else {
                 return;
             };
-            let Ok(cache) = self.host_cache.lock() else {
+            let Ok(mut cache) = self.host_cache.lock() else {
                 return;
             };
             let mut ready = Vec::new();
             let mut rest = Vec::with_capacity(pending.len());
             for (key, packet) in pending.drain(..) {
-                match cache.get(&key) {
-                    Some(HostState::Ready(strategy)) => ready.push((packet, *strategy)),
-                    _ => rest.push((key, packet)),
+                let strategy = match cache.get(&key) {
+                    Some(HostState::Ready(strategy)) => Some(*strategy),
+                    _ => base_domain(&key).and_then(|base| match cache.get(&base) {
+                        Some(HostState::Ready(strategy)) => Some(*strategy),
+                        _ => None,
+                    }),
+                };
+                match strategy {
+                    Some(strategy) => {
+                        let already_ready = matches!(cache.get(&key), Some(HostState::Ready(_)));
+                        if !already_ready {
+                            cache.insert(key.clone(), HostState::Ready(strategy));
+                        }
+                        ready.push((packet, strategy));
+                    }
+                    None => rest.push((key, packet)),
                 }
             }
             *pending = rest;
@@ -879,25 +951,29 @@ impl EngineInner {
         }
         // In per-host mode a new host is probed in the background and this
         // packet is held until the decision is ready (see `flush_pending`).
-        let Some(strategy) = self.effective_strategy(&client_hello, packet) else {
+        let Some(mut strategy) = self.effective_strategy(&client_hello, packet) else {
             return;
         };
-        if strategy.kind == StrategyKind::None {
-            self.pass(packet);
-            return;
-        }
-        // A host that already has a strategy but whose ClientHello keeps being
-        // retransmitted is stalled: the server never answered (typical for a
-        // blocked video host). Re-probe it with the expanded strategy set and
-        // hold this packet so it is replayed with the new decision.
+        // A host whose ClientHello keeps being retransmitted is stalled: the
+        // server never answered (typical for a blocked video host). Rotate to
+        // the next profile candidate immediately and send this retransmission
+        // with it, like switching Flowseal/zapret profiles, instead of retrying
+        // the same failed strategy forever. The stall check runs before the
+        // `None` early return too: a host cached as directly reachable can
+        // become blocked later and must be re-probed as well.
         if self.config.per_host {
             if let Some(sni) = &client_hello.sni {
                 let key = sni.to_ascii_lowercase();
-                if self.note_tcp_stall(&key, &tcp, Instant::now()) && !self.is_escalated(&key) {
-                    self.escalate_host(&key, packet);
-                    return;
+                if self.note_tcp_stall(&key, &tcp, Instant::now()) {
+                    if let Some(next) = self.rotate_host(&key, sni, strategy) {
+                        strategy = next;
+                    }
                 }
             }
+        }
+        if strategy.kind == StrategyKind::None {
+            self.pass(packet);
+            return;
         }
         // Record the strategy applied to real traffic so a connection that stays
         // stable can passively confirm it (see `sweep_passive_confirmations`).
@@ -935,6 +1011,10 @@ impl EngineInner {
         if existed {
             if entry.seq == tcp.seq {
                 entry.retransmissions = entry.retransmissions.saturating_add(1);
+                // Report the stall once per connection. Further retransmissions
+                // of the same sequence number must not rotate the host again
+                // before the new strategy has had a chance to get a reply.
+                return entry.retransmissions == TCP_STALL_RETRANSMISSIONS;
             } else {
                 // A different sequence number means a new connection: reset.
                 entry.seq = tcp.seq;
@@ -942,12 +1022,12 @@ impl EngineInner {
                 entry.retransmissions = 0;
             }
         }
-        entry.retransmissions >= TCP_STALL_RETRANSMISSIONS
+        false
     }
 
-    /// True when this host was escalated recently (within the cooldown), so a
-    /// single stall does not trigger repeated re-probes. After the cooldown a
-    /// new stall may probe again.
+    /// True when this host was rotated/escalated recently (within the cooldown),
+    /// so a single stall does not skip through the whole profile at once. After
+    /// the cooldown a new stall rotates again.
     fn is_escalated(&self, key: &str) -> bool {
         self.escalated
             .lock()
@@ -958,40 +1038,76 @@ impl EngineInner {
             .unwrap_or(false)
     }
 
-    /// Re-probe a stalled host: drop its cached decision, hold the packet and
-    /// run detection with the expanded strategy set. The held packet is replayed
-    /// once the new decision is ready (see [`flush_pending`]).
-    fn escalate_host(self: &Arc<Self>, key: &str, packet: &Packet) {
-        let already = self
-            .escalated
-            .lock()
-            .map(|mut map| {
-                let recent = map
-                    .get(key)
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(ESCALATION_COOLDOWN_SECS));
-                if !recent {
-                    map.insert(key.to_string(), Instant::now());
+    /// Snapshot of strategies that already failed for this host, including
+    /// failures recorded for its base domain (shared between sibling hosts).
+    fn failed_snapshot(&self, key: &str) -> Vec<Strategy> {
+        let Ok(failed) = self.rotation_failed.lock() else {
+            return Vec::new();
+        };
+        let mut result = failed.get(key).cloned().unwrap_or_default();
+        if let Some(base) = base_domain(key) {
+            if let Some(base_failed) = failed.get(&base) {
+                for strategy in base_failed {
+                    if !result.contains(strategy) {
+                        result.push(*strategy);
+                    }
                 }
-                recent
-            })
-            .unwrap_or(false);
-        if already {
-            return;
+            }
         }
-        self.bump(|stats| stats.stall_reprobes += 1);
-        self.logger.warn(format!(
-            "DPI: {key} — соединение зависло (сервер не ответил на ClientHello), перепробую стратегии"
-        ));
-        // The current strategy failed for this host: drop any pending passive
-        // confirmation so it is not cached as working.
+        result
+    }
+
+    /// Rotate a stalled host to the next strategy of its profile (Flowseal/
+    /// zapret-style cycling). The failed strategy is remembered and skipped,
+    /// the next candidate is applied immediately to the retransmitted
+    /// ClientHello, and the decision is propagated to the base domain and cached
+    /// sibling hosts using the same failed strategy (all rr*.googlevideo.com
+    /// hosts rotate together). Returns `None` while the per-host cooldown is
+    /// active.
+    fn rotate_host(&self, key: &str, sni: &str, current: Strategy) -> Option<Strategy> {
+        if self.is_escalated(key) {
+            return None;
+        }
+        if let Ok(mut map) = self.escalated.lock() {
+            map.insert(key.to_string(), Instant::now());
+        }
+        let mut failed = self.failed_snapshot(key);
+        if !failed.contains(&current) {
+            failed.push(current);
+        }
+        let candidates = host_probe_candidates(sni, true, &self.config.strategy_candidates);
+        let next = next_rotation_candidate(&candidates, current, &mut failed);
+        if let Ok(mut map) = self.rotation_failed.lock() {
+            map.insert(key.to_string(), failed.clone());
+            if let Some(base) = base_domain(key) {
+                map.insert(base, failed);
+            }
+        }
+        // The failed strategy must not be passively confirmed as working.
         if let Ok(mut applied) = self.applied.lock() {
             applied.remove(key);
         }
+        let base = base_domain(key);
         if let Ok(mut cache) = self.host_cache.lock() {
-            cache.insert(key.to_string(), HostState::Probing);
+            cache.insert(key.to_string(), HostState::Ready(next));
+            if let Some(base) = &base {
+                let suffix = format!(".{base}");
+                for (host, state) in cache.iter_mut() {
+                    if let HostState::Ready(strategy) = state {
+                        if *strategy == current && (host == base || host.ends_with(&suffix)) {
+                            *state = HostState::Ready(next);
+                        }
+                    }
+                }
+            }
         }
-        self.hold(key, packet);
-        self.spawn_probe(key.to_string(), key.to_string(), true);
+        self.bump(|stats| stats.stall_reprobes += 1);
+        self.logger.warn(format!(
+            "DPI: {key} — стратегия {} не сработала (сервер не ответил на ClientHello), переключаюсь на {}",
+            current.describe(),
+            next.describe()
+        ));
+        Some(next)
     }
 
     /// Handle a UDP packet. Returns `true` when the packet was handled and must
@@ -1911,10 +2027,24 @@ const WELL_KNOWN_UDP_PORTS: &[u16] = &[
 /// can be fingerprint-blocked), so real browser traffic is the reliable signal.
 const PASSIVE_CONFIRM_SECS: u64 = 8;
 
-/// Minimum seconds between two escalation re-probes of the same host. A
-/// confirmed strategy clears the timer, so this only throttles repeated stalls
-/// while a re-probe is still running.
-const ESCALATION_COOLDOWN_SECS: u64 = 30;
+/// Minimum seconds between two strategy rotations of the same host. A
+/// confirmed strategy clears the timer; a short cooldown lets a new stalled
+/// connection rotate to the next profile candidate instead of waiting half a
+/// minute, while still preventing one burst of stalls from skipping the whole
+/// profile at once.
+const ESCALATION_COOLDOWN_SECS: u64 = 5;
+
+/// Maximum number of TLS probes running at once for one host. Trying every
+/// candidate in parallel opens dozens of connections to the same CDN node,
+/// which makes Google throttle the host (YouTube "loads every other time").
+/// A small worker pool keeps the burst bounded while trying candidates in
+/// profile order.
+const MAX_PARALLEL_PROBES: usize = 6;
+
+/// After the first successful probe, wait a short grace period for a
+/// higher-priority candidate (earlier in the profile) to succeed too, so the
+/// selector prefers zapret's top strategy over a lucky lower-priority one.
+const PROBE_PREFERENCE_GRACE: Duration = Duration::from_millis(120);
 
 /// Payload bytes per IP fragment for a voice/game UDP packet. Small fragments
 /// split the DTLS handshake into pieces a DPI without IP reassembly cannot see;
@@ -2639,45 +2769,252 @@ fn escalated_probe_candidates() -> Vec<Strategy> {
     candidates
 }
 
+/// Hosts served by Google's video CDN (YouTube). The TSPU throttles
+/// googlevideo.com; zapret/Flowseal's YouTube profile tries `fake,badseq,split2`
+/// and `fake,badseq,disorder2` first.
+fn is_youtube_host(host: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "googlevideo.com",
+        "youtube.com",
+        "youtu.be",
+        "youtube-nocookie.com",
+        "ytimg.com",
+        "ggpht.com",
+        "gvt1.com",
+        "gvt2.com",
+    ];
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    SUFFIXES
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+/// Discord domains (the voice channel itself is UDP; this profile covers the
+/// TCP/WebSocket/TLS endpoints that can be throttled by SNI).
+fn is_discord_host(host: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "discord.com",
+        "discord.gg",
+        "discordapp.com",
+        "discordapp.net",
+        "discord.media",
+        "discordcdn.com",
+    ];
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    SUFFIXES
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+/// Flowseal/zapret-style YouTube/googlevideo profile order.
+fn youtube_probe_candidates() -> Vec<Strategy> {
+    let position = |kind: StrategyKind, position: usize| Strategy {
+        kind,
+        position,
+        ttl: 0,
+    };
+    vec![
+        position(StrategyKind::FakeBadseqSplit, 1),
+        position(StrategyKind::FakeBadseqSplit, 2),
+        position(StrategyKind::FakeBadseqDisorder, 1),
+        position(StrategyKind::FakeBadseqDisorder, 2),
+        position(StrategyKind::FakeMd5SigSplit, 2),
+        position(StrategyKind::FakeMd5SigDisorder, 2),
+        position(StrategyKind::FakeTsSplit, 2),
+        position(StrategyKind::FakeTsDisorder, 2),
+        position(StrategyKind::TlsRec, 1),
+        position(StrategyKind::TlsRec, 2),
+        Strategy::new(StrategyKind::FakeTlsRec),
+        position(StrategyKind::FakeTtlSplit, 2),
+        position(StrategyKind::FakeTtlDisorder, 2),
+        position(StrategyKind::SeqOvl, 2),
+        position(StrategyKind::SeqOvlDisorder, 2),
+        Strategy::new(StrategyKind::MultiSplit),
+        Strategy::new(StrategyKind::Oob),
+        position(StrategyKind::FakeSplit, 2),
+        position(StrategyKind::FakeDisorder, 2),
+        position(StrategyKind::Split, 2),
+        position(StrategyKind::Disorder, 2),
+        Strategy::new(StrategyKind::Split),
+        Strategy::new(StrategyKind::Disorder),
+    ]
+}
+
+/// Flowseal/zapret-style Discord profile order: plain split/disorder first,
+/// then fake+split, tlsrec and the overlap/urgent variants.
+fn discord_probe_candidates() -> Vec<Strategy> {
+    let position = |kind: StrategyKind, position: usize| Strategy {
+        kind,
+        position,
+        ttl: 0,
+    };
+    vec![
+        position(StrategyKind::Split, 2),
+        position(StrategyKind::Disorder, 2),
+        position(StrategyKind::FakeBadseqSplit, 2),
+        position(StrategyKind::FakeBadseqDisorder, 2),
+        Strategy::new(StrategyKind::TlsRec),
+        Strategy::new(StrategyKind::FakeSplit),
+        Strategy::new(StrategyKind::FakeDisorder),
+        position(StrategyKind::FakeMd5SigSplit, 2),
+        position(StrategyKind::FakeMd5SigDisorder, 2),
+        Strategy::new(StrategyKind::MultiSplit),
+        Strategy::new(StrategyKind::Oob),
+        position(StrategyKind::SeqOvl, 2),
+        position(StrategyKind::SeqOvlDisorder, 2),
+        Strategy::new(StrategyKind::Split),
+        Strategy::new(StrategyKind::Disorder),
+    ]
+}
+
+fn extend_candidates(candidates: &mut Vec<Strategy>, items: Vec<Strategy>) {
+    for strategy in items {
+        if matches!(strategy.kind, StrategyKind::Auto | StrategyKind::None) {
+            continue;
+        }
+        if !candidates.contains(&strategy) {
+            candidates.push(strategy);
+        }
+    }
+}
+
+/// Ordered candidate list for a host (Flowseal/zapret-style profile): custom
+/// user strategies first, then the service profile (YouTube/googlevideo,
+/// Discord), then the generic technique set. `escalate` selects the expanded
+/// generic set used for rotation after the fast pass was exhausted.
+fn host_probe_candidates(host: &str, escalate: bool, custom: &[Strategy]) -> Vec<Strategy> {
+    let mut candidates = Vec::new();
+    extend_candidates(&mut candidates, custom.to_vec());
+    if is_youtube_host(host) {
+        extend_candidates(&mut candidates, youtube_probe_candidates());
+    } else if is_discord_host(host) {
+        extend_candidates(&mut candidates, discord_probe_candidates());
+    }
+    extend_candidates(
+        &mut candidates,
+        if escalate {
+            escalated_probe_candidates()
+        } else {
+            auto_probe_candidates()
+        },
+    );
+    candidates
+}
+
+/// Pick the next strategy after `current` failed: the first candidate after it
+/// in the profile order that has not failed yet. When every candidate failed,
+/// the failure list is cleared and the cycle starts over (Flowseal-style
+/// profile rotation). `current` is never returned again in the same cycle.
+fn next_rotation_candidate(
+    candidates: &[Strategy],
+    current: Strategy,
+    failed: &mut Vec<Strategy>,
+) -> Strategy {
+    if candidates.is_empty() {
+        return current;
+    }
+    let start = candidates
+        .iter()
+        .position(|candidate| *candidate == current)
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    for offset in 0..candidates.len() {
+        let candidate = candidates[(start + offset) % candidates.len()];
+        if !failed.contains(&candidate) {
+            return candidate;
+        }
+    }
+    failed.clear();
+    for offset in 0..candidates.len() {
+        let candidate = candidates[(start + offset) % candidates.len()];
+        if candidate != current {
+            return candidate;
+        }
+    }
+    current
+}
+
+fn candidate_rank(candidates: &[Strategy], strategy: Strategy) -> usize {
+    candidates
+        .iter()
+        .position(|candidate| *candidate == strategy)
+        .unwrap_or(usize::MAX)
+}
+
+/// Running candidate probe whose result may arrive after the fast budget.
+struct LateProbe {
+    receiver: std::sync::mpsc::Receiver<Strategy>,
+    /// Set when the decision is made or the engine stops, so worker threads
+    /// stop pulling further candidates instead of probing the whole profile.
+    stop_workers: Arc<AtomicBool>,
+}
+
 /// Result of the fast per-host detection.
 struct Detection {
     strategy: Strategy,
     /// True when the direct path or a candidate passed the probe.
     confirmed: bool,
-    /// When no candidate passed within the fast budget, the probe threads
-    /// keep running and the first success is delivered here.
-    late: Option<std::sync::mpsc::Receiver<Strategy>>,
+    /// When no candidate passed within the fast budget, the probe workers keep
+    /// running and the first success is delivered here.
+    late: Option<LateProbe>,
 }
 
 /// Pick a strategy for one SNI host by probing it.
 ///
 /// First the direct path is tested (250 ms): hosts that are not blocked are
-/// left untouched. Then the strategy that worked for the previous host is
-/// tried together with all candidates in parallel. The first one that
-/// completes a valid TLS handshake (with a certificate matching the original
-/// host) is cached and used for every ClientHello to this host. If nothing
-/// passes within the fast budget (750 ms), the first candidate is used as a
-/// fallback and the held ClientHello is released, while the probe threads
-/// continue in the background: a late success upgrades the host entry and
-/// replays the held ClientHello with the confirmed strategy.
+/// left untouched. Then the ordered profile candidates are tried by a small
+/// worker pool (bounded parallel connections instead of dozens at once) in
+/// profile order. The first one that completes a valid TLS handshake is
+/// cached and used for every ClientHello to this host; a short preference
+/// grace lets a higher-priority profile strategy win when it also succeeds.
+/// If nothing passes within the fast budget (750 ms), the best fallback is
+/// used and the held ClientHello is released, while the workers continue in
+/// the background: a late success upgrades the host entry and replays the
+/// held ClientHello with the confirmed strategy.
 ///
-/// The host is resolved once and the addresses are shared by every candidate
-/// probe: a slow DNS lookup must not delay dozens of threads or eat the fast
-/// budget.
-fn detect_host_strategy(sni: &str, inner: &EngineInner, escalate: bool) -> Detection {
+/// Strategies that already failed for this host are skipped. The host is
+/// resolved once and the addresses are shared by every candidate probe.
+fn detect_host_strategy(sni: &str, inner: &EngineInner, failed: &[Strategy]) -> Detection {
     // Worst-case hold: DIRECT_TIMEOUT + FAST_BUDGET ≈ 1.0 s.
     const DIRECT_TIMEOUT: Duration = Duration::from_millis(250);
     const FAST_BUDGET: Duration = Duration::from_millis(750);
     // The background probe keeps listening much longer: throttled Google GGC
-    // nodes may complete the handshake only after a few seconds. An escalated
-    // re-probe (after a stalled connection) waits even longer because the first
-    // pass already exhausted the fast budget.
+    // nodes may complete the handshake only after a few seconds.
     const PROBE_TIMEOUT: Duration = Duration::from_millis(5000);
-    const ESCALATED_PROBE_TIMEOUT: Duration = Duration::from_millis(8000);
     let ports = &inner.probe_ports;
+    let preferred = inner.preferred.lock().ok().and_then(|value| *value);
+    let mut candidates = Vec::new();
+    if let Some(strategy) = preferred {
+        if !failed.contains(&strategy)
+            && !matches!(strategy.kind, StrategyKind::Auto | StrategyKind::None)
+        {
+            candidates.push(strategy);
+        }
+    }
+    for candidate in host_probe_candidates(sni, false, &inner.config.strategy_candidates) {
+        if !failed.contains(&candidate) && !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    if candidates.is_empty() {
+        // Every candidate failed for this host: start the profile over.
+        candidates = host_probe_candidates(sni, false, &inner.config.strategy_candidates);
+    }
+    let fallback = candidates
+        .iter()
+        .copied()
+        .find(|strategy| is_reusable_fallback(strategy.kind) && !failed.contains(strategy))
+        .or_else(|| {
+            let preferred = fallback_strategy(inner);
+            if failed.contains(&preferred) {
+                None
+            } else {
+                Some(preferred)
+            }
+        })
+        .unwrap_or_else(default_fallback_strategy);
     let addrs = Arc::new(probe::resolve_host(sni));
     if addrs.is_empty() {
-        let fallback = fallback_strategy(inner);
         inner.logger.warn(format!(
             "DPI: {sni} — не удалось разрешить хост, применяю {}",
             fallback.describe()
@@ -2689,75 +3026,99 @@ fn detect_host_strategy(sni: &str, inner: &EngineInner, escalate: bool) -> Detec
         };
     }
     let direct = Strategy::new(StrategyKind::None);
-    let direct_outcome = probe::probe_addrs(sni, &addrs, direct, DIRECT_TIMEOUT, ports);
-    if direct_outcome.is_success() {
-        inner.logger.info(format!("DPI: {sni} — прямой доступ, без обхода"));
-        return Detection {
-            strategy: direct,
-            confirmed: true,
-            late: None,
-        };
-    }
-    // Try the strategy that worked for the previous host together with all
-    // other candidates, so the whole search fits into about one second. An
-    // escalated re-probe (after a stalled connection) uses the expanded set and
-    // a longer per-candidate budget.
-    let preferred = inner.preferred.lock().ok().and_then(|value| *value);
-    let mut candidates = Vec::new();
-    if let Some(strategy) = preferred {
-        candidates.push(strategy);
-    }
-    let base = if escalate {
-        escalated_probe_candidates()
+    let direct_skipped = failed.contains(&direct);
+    let direct_outcome = if direct_skipped {
+        None
     } else {
-        auto_probe_candidates()
+        Some(probe::probe_addrs(sni, &addrs, direct, DIRECT_TIMEOUT, ports))
     };
-    for candidate in base {
-        if !candidates.contains(&candidate) {
-            candidates.push(candidate);
+    if let Some(outcome) = direct_outcome {
+        if outcome.is_success() {
+            inner.logger.info(format!("DPI: {sni} — прямой доступ, без обхода"));
+            return Detection {
+                strategy: direct,
+                confirmed: true,
+                late: None,
+            };
         }
     }
-    let probe_timeout = if escalate {
-        ESCALATED_PROBE_TIMEOUT
-    } else {
-        PROBE_TIMEOUT
-    };
+    let direct_desc = direct_outcome
+        .map(|outcome| outcome.describe())
+        .unwrap_or("прямой путь уже не сработал");
     let candidate_count = candidates.len();
+    let queue: Arc<Mutex<VecDeque<Strategy>>> =
+        Arc::new(Mutex::new(candidates.iter().copied().collect()));
+    let stop_workers = Arc::new(AtomicBool::new(false));
     let (sender, receiver) = std::sync::mpsc::channel();
-    for strategy in candidates {
+    let worker_count = candidate_count.min(MAX_PARALLEL_PROBES).max(1);
+    for _ in 0..worker_count {
         let sender = sender.clone();
         let host = sni.to_string();
         let ports = Arc::clone(ports);
         let addrs = Arc::clone(&addrs);
+        let queue = Arc::clone(&queue);
+        let stop_workers = Arc::clone(&stop_workers);
         let _ = std::thread::Builder::new()
             .name("dpi-probe-candidate".to_string())
-            .spawn(move || {
-                if probe::probe_addrs(&host, &addrs, strategy, probe_timeout, &ports).is_success() {
+            .spawn(move || loop {
+                if stop_workers.load(Ordering::SeqCst) {
+                    break;
+                }
+                let next = queue.lock().ok().and_then(|mut queue| queue.pop_front());
+                let Some(strategy) = next else {
+                    break;
+                };
+                if probe::probe_addrs(&host, &addrs, strategy, PROBE_TIMEOUT, &ports).is_success()
+                {
                     let _ = sender.send(strategy);
+                    break;
                 }
             });
     }
     drop(sender);
     match receiver.recv_timeout(FAST_BUDGET) {
-        Ok(strategy) => {
+        Ok(first) => {
+            // Prefer the highest-priority candidate from the profile if it also
+            // succeeds within the short grace window, instead of caching a
+            // lower-priority strategy only because it answered first.
+            let mut best = first;
+            let mut best_rank = candidate_rank(&candidates, best);
+            let grace_end = Instant::now() + PROBE_PREFERENCE_GRACE;
+            while best_rank > 0 {
+                let remaining = grace_end.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match receiver.recv_timeout(remaining) {
+                    Ok(strategy) => {
+                        let rank = candidate_rank(&candidates, strategy);
+                        if rank < best_rank {
+                            best = strategy;
+                            best_rank = rank;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            stop_workers.store(true, Ordering::SeqCst);
             inner.logger.info(format!(
                 "DPI: {sni} — выбрана стратегия: {}",
-                strategy.describe()
+                best.describe()
             ));
             Detection {
-                strategy,
+                strategy: best,
                 confirmed: true,
                 late: None,
             }
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            // Every candidate failed quickly: nothing to wait for.
-            let fallback = fallback_strategy(inner);
+            stop_workers.store(true, Ordering::SeqCst);
             inner.logger.warn(format!(
                 "DPI: {sni} — ни одна из {} стратегий не прошла проверку (адресов: {}, прямой тест: {}), применяю {}",
                 candidate_count,
                 addrs.len(),
-                direct_outcome.describe(),
+                direct_desc,
                 fallback.describe()
             ));
             Detection {
@@ -2767,21 +3128,31 @@ fn detect_host_strategy(sni: &str, inner: &EngineInner, escalate: bool) -> Detec
             }
         }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            let fallback = fallback_strategy(inner);
             inner.logger.warn(format!(
                 "DPI: {sni} — за {} мс ни одна из {} стратегий не подтверждена (адресов: {}, прямой тест: {}), применяю {} (проба продолжается в фоне)",
                 FAST_BUDGET.as_millis(),
                 candidate_count,
                 addrs.len(),
-                direct_outcome.describe(),
+                direct_desc,
                 fallback.describe()
             ));
             Detection {
                 strategy: fallback,
                 confirmed: false,
-                late: Some(receiver),
+                late: Some(LateProbe {
+                    receiver,
+                    stop_workers,
+                }),
             }
         }
+    }
+}
+
+fn default_fallback_strategy() -> Strategy {
+    Strategy {
+        kind: StrategyKind::FakeBadseqSplit,
+        position: 1,
+        ttl: 0,
     }
 }
 
@@ -2795,11 +3166,7 @@ fn detect_host_strategy(sni: &str, inner: &EngineInner, escalate: bool) -> Detec
 /// example a TTL fake for an image CDN) from being applied to a blocked
 /// video host.
 fn fallback_strategy(inner: &EngineInner) -> Strategy {
-    let default = Strategy {
-        kind: StrategyKind::FakeBadseqSplit,
-        position: 1,
-        ttl: 0,
-    };
+    let default = default_fallback_strategy();
     match inner.preferred.lock().ok().and_then(|preferred| *preferred) {
         Some(strategy) if is_reusable_fallback(strategy.kind) => strategy,
         _ => default,
@@ -2840,14 +3207,29 @@ fn is_reusable_fallback(kind: StrategyKind) -> bool {
     )
 }
 
-/// Try each strategy from [`Strategy::auto_order`] until one works.
+/// Try each strategy from the host's ordered profile (custom list, service
+/// profile, generic set) until one works.
 ///
 /// When no strategy passes the probe (for example the probe host is blocked
 /// by IP or unreachable), the first candidate is kept as a fallback: the
 /// engine still applies it, so the user gets a working desynchronisation
 /// attempt instead of a hard failure.
 fn auto_select(dpi: &DpiConfig, log: &Logger) -> Result<Strategy> {
-    let candidates = Strategy::auto_order();
+    let custom: Vec<Strategy> = dpi
+        .strategy_candidates
+        .iter()
+        .filter_map(|raw| Strategy::parse(raw).ok())
+        .collect();
+    let candidates = host_probe_candidates(&dpi.probe_host, false, &custom);
+    if candidates.is_empty() {
+        let fallback = default_fallback_strategy();
+        log.warn(format!(
+            "DPI: нет доступных стратегий для {}, использую {}",
+            dpi.probe_host,
+            fallback.describe()
+        ));
+        return Ok(fallback);
+    }
     for candidate in &candidates {
         match try_strategy(dpi, *candidate, log) {
             Ok(true) => return Ok(*candidate),
@@ -3379,12 +3761,179 @@ mod tests {
         assert!(!engine.inner.note_tcp_stall("rr---sn google", &tcp, now));
         // The second retransmission of the same sequence number is.
         assert!(engine.inner.note_tcp_stall("rr---sn google", &tcp, now));
+        // The stall is reported once per connection: another retransmission of
+        // the same sequence number must not rotate the host again immediately.
+        assert!(!engine.inner.note_tcp_stall("rr---sn google", &tcp, now));
         // A different sequence number (new connection) resets the counter.
         let next = packet::Tcp {
             seq: 2000,
             ..tcp
         };
         assert!(!engine.inner.note_tcp_stall("rr---sn-google", &next, now));
+    }
+
+    #[test]
+    fn host_profiles_order_candidates_by_service() {
+        let youtube = host_probe_candidates("rr3---sn-aj5goc-5x.googlevideo.com", false, &[]);
+        assert_eq!(
+            youtube[0],
+            Strategy {
+                kind: StrategyKind::FakeBadseqSplit,
+                position: 1,
+                ttl: 0,
+            },
+            "YouTube profile starts with zapret's fake,badseq,split1"
+        );
+        let discord = host_probe_candidates("gateway.discord.com", false, &[]);
+        assert_eq!(
+            discord[0],
+            Strategy {
+                kind: StrategyKind::Split,
+                position: 2,
+                ttl: 0,
+            },
+            "Discord profile starts with split2"
+        );
+        let other = host_probe_candidates("example.com", false, &[]);
+        assert_eq!(other, auto_probe_candidates());
+
+        // Custom candidates are tried first and are not duplicated.
+        let custom = Strategy {
+            kind: StrategyKind::Split,
+            position: 7,
+            ttl: 0,
+        };
+        let with_custom = host_probe_candidates("www.youtube.com", false, &[custom]);
+        assert_eq!(with_custom[0], custom);
+        assert_eq!(with_custom.iter().filter(|strategy| **strategy == custom).count(), 1);
+
+        // The rotation set is the expanded superset of the fast profile.
+        let rotation = host_probe_candidates("www.youtube.com", true, &[]);
+        for candidate in &youtube {
+            assert!(rotation.contains(candidate), "rotation must contain {candidate:?}");
+        }
+    }
+
+    #[test]
+    fn rotation_skips_failed_candidates_and_cycles() {
+        let candidates = vec![
+            Strategy {
+                kind: StrategyKind::Split,
+                position: 2,
+                ttl: 0,
+            },
+            Strategy {
+                kind: StrategyKind::Disorder,
+                position: 2,
+                ttl: 0,
+            },
+            Strategy {
+                kind: StrategyKind::TlsRec,
+                position: 2,
+                ttl: 0,
+            },
+        ];
+        let mut failed = vec![candidates[1]];
+        let next = next_rotation_candidate(&candidates, candidates[0], &mut failed);
+        assert_eq!(next, candidates[2], "a failed candidate is skipped");
+
+        failed.extend([candidates[2], candidates[0]]);
+        let cycled = next_rotation_candidate(&candidates, candidates[0], &mut failed);
+        assert_eq!(cycled, candidates[1], "the cycle starts over after all failed");
+        assert!(failed.is_empty(), "the failure list is cleared for the new cycle");
+    }
+
+    #[test]
+    fn stalled_host_rotates_to_next_profile_candidate() {
+        let payload = tls::tests::real_client_hello();
+        let backend = RecordingBackend::new();
+        let mut dpi = config();
+        dpi.mode = "smart".to_string();
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let engine = Engine::new(
+            EngineConfig::from(&dpi, Strategy::new(StrategyKind::Auto)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::clone(&stats),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        let initial = Strategy {
+            kind: StrategyKind::FakeBadseqSplit,
+            position: 1,
+            ttl: 0,
+        };
+        let next = Strategy {
+            kind: StrategyKind::FakeBadseqSplit,
+            position: 2,
+            ttl: 0,
+        };
+        {
+            let mut cache = engine.inner.host_cache.lock().unwrap();
+            cache.insert("www.youtube.com".to_string(), HostState::Ready(initial));
+            cache.insert("youtube.com".to_string(), HostState::Ready(initial));
+        }
+        let packet = Packet {
+            data: ipv4_packet(&payload),
+            addr: vec![0u8; 64],
+        };
+        for _ in 0..3 {
+            engine.inner.process(&packet);
+        }
+        assert_eq!(stats.lock().unwrap().stall_reprobes, 1);
+        let cache = engine.inner.host_cache.lock().unwrap();
+        assert_eq!(
+            cache.get("www.youtube.com"),
+            Some(&HostState::Ready(next)),
+            "the stalled host switches to the next candidate"
+        );
+        assert_eq!(
+            cache.get("youtube.com"),
+            Some(&HostState::Ready(next)),
+            "the base domain rotates together with the host"
+        );
+    }
+
+    #[test]
+    fn stalled_direct_host_is_rotated_to_a_real_strategy() {
+        let payload = tls::tests::real_client_hello();
+        let backend = RecordingBackend::new();
+        let mut dpi = config();
+        dpi.mode = "smart".to_string();
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let engine = Engine::new(
+            EngineConfig::from(&dpi, Strategy::new(StrategyKind::Auto)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::clone(&stats),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        engine.inner.host_cache.lock().unwrap().insert(
+            "www.youtube.com".to_string(),
+            HostState::Ready(Strategy::new(StrategyKind::None)),
+        );
+        let packet = Packet {
+            data: ipv4_packet(&payload),
+            addr: vec![0u8; 64],
+        };
+        for _ in 0..3 {
+            engine.inner.process(&packet);
+        }
+        assert_eq!(stats.lock().unwrap().stall_reprobes, 1);
+        let cache = engine.inner.host_cache.lock().unwrap();
+        match cache.get("www.youtube.com") {
+            Some(HostState::Ready(strategy)) => assert_ne!(
+                strategy.kind,
+                StrategyKind::None,
+                "a stalled direct host must get a real bypass strategy"
+            ),
+            other => panic!("expected a concrete strategy, got {other:?}"),
+        }
+        drop(cache);
+        assert!(!backend.sent_packets().is_empty());
     }
 
     #[test]

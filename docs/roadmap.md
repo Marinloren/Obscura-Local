@@ -472,10 +472,33 @@
   runs `verify_background_stopped()`, logging whether anything is still alive.
 - `cargo test`: 204 passed, 0 failed, 1 ignored.
 
+## 1.6.5 — flexible strategy rotation (Flowseal/zapret style)
+- Service profiles: YouTube/googlevideo (zapret `fake,badseq,split/disorder`
+  first, then `tlsrec`, md5sig/ts fakes, overlap/urgent), Discord
+  (`split2`/`disorder2` first), generic set. New `[dpi] strategy_candidates`
+  lets the user put custom concrete strategies first, like picking a Flowseal
+  profile.
+- Per-host rotation: a stalled host remembers the failed strategy and switches
+  to the next profile candidate immediately on the retransmitted ClientHello
+  (instead of re-probing the same set), skips already failed candidates, cycles
+  after exhausting the list, and propagates the switch to the base domain and
+  cached sibling subdomains (all `rr*.googlevideo.com` rotate together).
+- A host cached as direct (`None`) is now checked for stalls too and gets a real
+  bypass strategy when it starts stalling.
+- Probing uses a bounded worker pool (max 6 parallel TLS probes per host) and
+  a short preference grace so a higher-priority profile strategy wins when it
+  also succeeds; this avoids dozens of simultaneous TLS connections to the same
+  CDN node (Google throttling made YouTube load every other time). Sibling hosts
+  wait for a running base-domain probe instead of starting their own.
+- `cargo test`: 209 passed, 0 failed, 1 ignored.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.
 - Optional DNS-over-QUIC upstream.
+- UDP voice/games: real RFC 9001 QUIC Initial fake, applying it to the first
+  packets of voice/game flows (including ports like 35501), broader voice
+  recognition, and inbound reply matching by local port (see `plan.md`).
 - Per-host strategy overrides in the config; more fooling combinations if
   the network requires them.
 

@@ -377,7 +377,10 @@ impl Strategy {
         !matches!(self.kind, StrategyKind::None)
     }
 
-    /// Concrete strategies tried by the global auto selector, in order.
+    /// Concrete strategies tried by the legacy global auto selector, in order.
+    /// Kept as a reference list for manual configuration and tests; the
+    /// per-host selector now builds service profiles (see engine.rs).
+    #[allow(dead_code)]
     pub fn auto_order() -> Vec<Strategy> {
         vec![
             Strategy {

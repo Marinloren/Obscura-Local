@@ -106,6 +106,11 @@ pub struct DpiConfig {
     /// `fake-split`, `fake-disorder`, `none`, optionally with a parameter
     /// (`split:64`, `fake:2`, `tlsrec:2`).
     pub strategy: String,
+    /// Custom candidate order for automatic strategy selection (Flowseal/zapret
+    /// style profiles): concrete strategies tried first, in this order, before
+    /// the built-in per-service profile (`fake-badseq-split:2`, `tlsrec:2`, ...).
+    /// Empty means the built-in order.
+    pub strategy_candidates: Vec<String>,
     /// Destination ports to inspect. Empty means every TCP port, so browsers,
     /// games and other apps that use TLS on non-standard ports are covered.
     pub ports: Vec<u16>,
@@ -166,6 +171,7 @@ impl Default for DpiConfig {
             enabled: true,
             mode: "smart".to_string(),
             strategy: "auto".to_string(),
+            strategy_candidates: Vec::new(),
             ports: Vec::new(),
             hosts: Vec::new(),
             fake_ttl: 1,
@@ -367,6 +373,17 @@ impl Config {
         }
         crate::validation::DnssecMode::parse(&self.dnssec.mode)?;
         crate::dpi::strategy::Strategy::parse(&self.dpi.strategy)?;
+        for raw in &self.dpi.strategy_candidates {
+            let strategy = crate::dpi::strategy::Strategy::parse(raw)
+                .with_context(|| format!("invalid dpi strategy_candidates entry '{raw}'"))?;
+            if matches!(
+                strategy.kind,
+                crate::dpi::strategy::StrategyKind::Auto
+                    | crate::dpi::strategy::StrategyKind::None
+            ) {
+                bail!("dpi strategy_candidates entries must be concrete strategies (got '{raw}')");
+            }
+        }
         if !matches!(
             self.dpi.mode.to_ascii_lowercase().as_str(),
             "auto" | "manual" | "smart"
@@ -495,6 +512,19 @@ endpoints = ["https://dns.google/dns-query"]
         config.server.udp_enabled = false;
         config.server.tcp_enabled = false;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn validates_dpi_strategy_candidates() {
+        let mut config = Config::default();
+        config.dpi.strategy_candidates = vec!["fake-badseq-split:1".to_string(), "tlsrec:2".to_string()];
+        config.validate().expect("concrete candidates validate");
+
+        config.dpi.strategy_candidates = vec!["auto".to_string()];
+        assert!(config.validate().is_err(), "auto is not a concrete candidate");
+
+        config.dpi.strategy_candidates = vec!["bogus".to_string()];
+        assert!(config.validate().is_err(), "unknown candidate must be rejected");
     }
 
     #[test]
