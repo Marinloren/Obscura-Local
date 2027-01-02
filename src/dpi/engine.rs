@@ -354,6 +354,17 @@ struct EngineInner {
     /// passive-confirmation window is confirmed and cached, even when the active
     /// probe could not verify it (the probe's own ClientHello may be blocked).
     applied: Mutex<HashMap<String, (Strategy, Instant)>>,
+    /// Strategies confirmed for a host (active probe or a stable traffic
+    /// window). A confirmed strategy is sticky: a single stalled connection
+    /// must not rotate it away, otherwise the host cycles through the whole
+    /// profile every few seconds and every rotation breaks the connections
+    /// that were already working.
+    confirmed: Mutex<HashMap<String, Strategy>>,
+    /// Stalled connections counted for a confirmed host since the last clean
+    /// traffic window: (time of the last stall, number of stalled
+    /// connections). The host rotates only after repeated stalls without any
+    /// stable window in between.
+    stall_evidence: Mutex<HashMap<String, (Instant, u32)>>,
 }
 
 /// The running DPI engine.
@@ -390,6 +401,8 @@ impl Engine {
             escalated: Mutex::new(HashMap::new()),
             rotation_failed: Mutex::new(HashMap::new()),
             applied: Mutex::new(HashMap::new()),
+            confirmed: Mutex::new(HashMap::new()),
+            stall_evidence: Mutex::new(HashMap::new()),
         });
         Self { inner, stop }
     }
@@ -546,16 +559,46 @@ impl EngineInner {
 
     /// Remember an active strategy for the host and its base domain, and
     /// persist the learned cache so the next run skips probing.
-    fn remember(&self, key: &str, strategy: Strategy) {
+    ///
+    /// Returns `true` when this is a new confirmation for the host (the host
+    /// had no confirmed strategy or a different one). Repeated confirmations
+    /// of the same strategy are not logged or propagated again: a passive
+    /// confirmation repeats every few seconds while the host keeps working
+    /// and must not rewrite the base domain or reset the rotation history.
+    fn remember(&self, key: &str, strategy: Strategy) -> bool {
         if strategy.kind == StrategyKind::None {
-            return;
+            return false;
         }
+        let is_new = self
+            .confirmed
+            .lock()
+            .map(|mut confirmed| {
+                if confirmed.get(key) == Some(&strategy) {
+                    false
+                } else {
+                    confirmed.insert(key.to_string(), strategy);
+                    true
+                }
+            })
+            .unwrap_or(true);
+        let mut changed = is_new;
         if let Ok(mut cache) = self.host_cache.lock() {
             // Save for the exact host.
-            cache.insert(key.to_string(), HostState::Ready(strategy));
+            let host_changed =
+                !matches!(cache.get(key), Some(HostState::Ready(prev)) if *prev == strategy);
+            if host_changed {
+                cache.insert(key.to_string(), HostState::Ready(strategy));
+                changed = true;
+            }
             // Also save for the base domain so sibling subdomains reuse it.
+            // A repeated confirmation does not overwrite a base entry that
+            // already has a concrete strategy (another sibling may have been
+            // confirmed with its own one).
             if let Some(base) = base_domain(key) {
-                cache.insert(base, HostState::Ready(strategy));
+                let base_ready = matches!(cache.get(&base), Some(HostState::Ready(_)));
+                if is_new || !base_ready {
+                    cache.insert(base, HostState::Ready(strategy));
+                }
             }
         }
         // A confirmed strategy clears the escalation state so a later stall can
@@ -566,15 +609,18 @@ impl EngineInner {
                 escalated.remove(&base);
             }
         }
-        // The confirmed strategy works: start a fresh rotation cycle if the host
-        // stalls again later.
-        if let Ok(mut failed) = self.rotation_failed.lock() {
-            failed.remove(key);
-            if let Some(base) = base_domain(key) {
-                failed.remove(&base);
+        // A new confirmation starts a clean stall history. The failure list is
+        // kept: a strategy that already failed for this host stays skipped in
+        // the rotation order instead of being retried right after a stall.
+        if is_new {
+            if let Ok(mut evidence) = self.stall_evidence.lock() {
+                evidence.remove(key);
             }
         }
-        self.persist_cache();
+        if changed {
+            self.persist_cache();
+        }
+        is_new
     }
 
     /// Record the strategy applied to a host's real traffic, with the time it
@@ -621,7 +667,30 @@ impl EngineInner {
             if strategy.kind == StrategyKind::None {
                 continue;
             }
-            self.remember(&host, strategy);
+            let is_new = self.remember(&host, strategy);
+            // A full clean window after the last stall proves the strategy
+            // works: reset the stall evidence so a flaky-but-working path
+            // (one stalled connection every few seconds apart) never rotates
+            // the confirmed strategy away.
+            let clean_window = self
+                .stall_evidence
+                .lock()
+                .ok()
+                .map(|evidence| match evidence.get(&host) {
+                    Some((last_stall, _)) => {
+                        now.saturating_duration_since(*last_stall) >= window
+                    }
+                    None => true,
+                })
+                .unwrap_or(true);
+            if clean_window {
+                if let Ok(mut evidence) = self.stall_evidence.lock() {
+                    evidence.remove(&host);
+                }
+            }
+            if !is_new {
+                continue;
+            }
             if is_reusable_fallback(strategy.kind) {
                 if let Ok(mut preferred) = self.preferred.lock() {
                     *preferred = Some(strategy);
@@ -713,12 +782,12 @@ impl EngineInner {
                     // for one host (for example an image CDN) must not be tried
                     // first — or reused as a fallback — for a blocked video
                     // host, where it would leave the real ClientHello intact.
-                    if is_reusable_fallback(strategy.kind) {
+                    let confirmed_now = inner.remember(&key, strategy);
+                    if confirmed_now && is_reusable_fallback(strategy.kind) {
                         if let Ok(mut preferred) = inner.preferred.lock() {
                             *preferred = Some(strategy);
                         }
                     }
-                    inner.remember(&key, strategy);
                 }
                 inner.store_host_decision(&key, strategy);
                 // Send the held ClientHello right away instead of waiting for
@@ -763,12 +832,12 @@ impl EngineInner {
                                 "DPI: {sni} — выбрана стратегия: {} (фоновая проба)",
                                 strategy.describe()
                             ));
-                            if is_reusable_fallback(strategy.kind) {
+                            let confirmed_now = inner.remember(&key, strategy);
+                            if confirmed_now && is_reusable_fallback(strategy.kind) {
                                 if let Ok(mut preferred) = inner.preferred.lock() {
                                     *preferred = Some(strategy);
                                 }
                             }
-                            inner.remember(&key, strategy);
                             inner.store_host_decision(&key, strategy);
                             // The fast fallback was already sent and the
                             // browser may still wait for the handshake: replay
@@ -955,18 +1024,29 @@ impl EngineInner {
             return;
         };
         // A host whose ClientHello keeps being retransmitted is stalled: the
-        // server never answered (typical for a blocked video host). Rotate to
-        // the next profile candidate immediately and send this retransmission
-        // with it, like switching Flowseal/zapret profiles, instead of retrying
-        // the same failed strategy forever. The stall check runs before the
-        // `None` early return too: a host cached as directly reachable can
-        // become blocked later and must be re-probed as well.
+        // server never answered (typical for a blocked video host). An
+        // unconfirmed strategy is rotated to the next profile candidate right
+        // away, like switching Flowseal/zapret profiles. A strategy confirmed
+        // by real traffic is sticky: a single stalled connection does not
+        // rotate it, otherwise the host would cycle through the whole profile
+        // and break the connections that were already working. The stall check
+        // runs before the `None` early return too: a host cached as directly
+        // reachable can become blocked later and must be re-probed as well.
         if self.config.per_host {
             if let Some(sni) = &client_hello.sni {
                 let key = sni.to_ascii_lowercase();
                 if self.note_tcp_stall(&key, &tcp, Instant::now()) {
-                    if let Some(next) = self.rotate_host(&key, sni, strategy) {
-                        strategy = next;
+                    match self.rotate_host(&key, sni, strategy) {
+                        Some(next) => strategy = next,
+                        None => {
+                            // The confirmed strategy is kept: restart the
+                            // passive confirmation window from this stall so
+                            // the stalled connection is not mistaken for a
+                            // stable one by an older confirmation timer.
+                            if let Ok(mut applied) = self.applied.lock() {
+                                applied.remove(&key);
+                            }
+                        }
                     }
                 }
             }
@@ -1062,11 +1142,47 @@ impl EngineInner {
     /// the next candidate is applied immediately to the retransmitted
     /// ClientHello, and the decision is propagated to the base domain and cached
     /// sibling hosts using the same failed strategy (all rr*.googlevideo.com
-    /// hosts rotate together). Returns `None` while the per-host cooldown is
-    /// active.
+    /// hosts rotate together).
+    ///
+    /// Returns `None` while the per-host cooldown is active, and when the
+    /// current strategy was confirmed by real traffic: a confirmed strategy is
+    /// kept through a single stalled connection and rotates only after several
+    /// stalled connections in a row without a stable window between them.
     fn rotate_host(&self, key: &str, sni: &str, current: Strategy) -> Option<Strategy> {
         if self.is_escalated(key) {
             return None;
+        }
+        let confirmed = self
+            .confirmed
+            .lock()
+            .map(|confirmed| confirmed.get(key) == Some(&current))
+            .unwrap_or(false);
+        if confirmed {
+            let now = Instant::now();
+            let count = self
+                .stall_evidence
+                .lock()
+                .map(|mut evidence| {
+                    let entry = evidence.entry(key.to_string()).or_insert((now, 0));
+                    if now.saturating_duration_since(entry.0)
+                        > Duration::from_secs(STALL_EVIDENCE_WINDOW_SECS)
+                    {
+                        entry.1 = 0;
+                    }
+                    entry.0 = now;
+                    entry.1 = entry.1.saturating_add(1);
+                    entry.1
+                })
+                .unwrap_or(STALLS_BEFORE_ROTATE_CONFIRMED);
+            if count < STALLS_BEFORE_ROTATE_CONFIRMED {
+                self.logger.info(format!(
+                    "DPI: {key} — зависло соединение при подтверждённой стратегии {}, остаюсь на ней ({}/{})",
+                    current.describe(),
+                    count,
+                    STALLS_BEFORE_ROTATE_CONFIRMED
+                ));
+                return None;
+            }
         }
         if let Ok(mut map) = self.escalated.lock() {
             map.insert(key.to_string(), Instant::now());
@@ -1087,6 +1203,27 @@ impl EngineInner {
         if let Ok(mut applied) = self.applied.lock() {
             applied.remove(key);
         }
+        if let Ok(mut confirmed) = self.confirmed.lock() {
+            confirmed.remove(key);
+        }
+        if let Ok(mut evidence) = self.stall_evidence.lock() {
+            evidence.remove(key);
+        }
+        // Siblings that use the same strategy rotate too, except those whose
+        // own strategy was already confirmed by real traffic: rotating them
+        // would break their working connections.
+        let confirmed_hosts: Vec<String> = self
+            .confirmed
+            .lock()
+            .ok()
+            .map(|confirmed| {
+                confirmed
+                    .iter()
+                    .filter(|(_, strategy)| **strategy == current)
+                    .map(|(host, _)| host.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let base = base_domain(key);
         if let Ok(mut cache) = self.host_cache.lock() {
             cache.insert(key.to_string(), HostState::Ready(next));
@@ -1094,7 +1231,10 @@ impl EngineInner {
                 let suffix = format!(".{base}");
                 for (host, state) in cache.iter_mut() {
                     if let HostState::Ready(strategy) = state {
-                        if *strategy == current && (host == base || host.ends_with(&suffix)) {
+                        if *strategy == current
+                            && (host == base || host.ends_with(&suffix))
+                            && !confirmed_hosts.contains(host)
+                        {
                             *state = HostState::Ready(next);
                         }
                     }
@@ -1102,8 +1242,13 @@ impl EngineInner {
             }
         }
         self.bump(|stats| stats.stall_reprobes += 1);
+        let reason = if confirmed {
+            "подтверждённая стратегия перестала отвечать"
+        } else {
+            "сервер не ответил на ClientHello"
+        };
         self.logger.warn(format!(
-            "DPI: {key} — стратегия {} не сработала (сервер не ответил на ClientHello), переключаюсь на {}",
+            "DPI: {key} — стратегия {} не сработала ({reason}), переключаюсь на {}",
             current.describe(),
             next.describe()
         ));
@@ -1994,9 +2139,21 @@ const BADSEQ_SHIFT: i32 = -0x1000_0000;
 
 /// How many times the same ClientHello sequence number must be retransmitted
 /// before the host is treated as stalled and re-probed. Browsers retransmit at
-/// roughly 1 s, 2 s, 4 s, so two retransmissions (~7 s of silence) is a safe
-/// signal that the server is not answering rather than merely slow.
-const TCP_STALL_RETRANSMISSIONS: u32 = 2;
+/// roughly 0.2 s, 0.4 s, 0.8 s, so three retransmissions (~1.5 s of silence) is
+/// a safe signal that the server is not answering rather than merely slow.
+const TCP_STALL_RETRANSMISSIONS: u32 = 3;
+
+/// How many stalled connections a confirmed strategy must produce (without a
+/// stable traffic window between them) before the host rotates away from it.
+/// One stalled connection is normal on a throttled path; rotating on every
+/// stall made a host cycle through the whole profile every few seconds.
+const STALLS_BEFORE_ROTATE_CONFIRMED: u32 = 3;
+
+/// Seconds after the last stall during which the stall evidence of a confirmed
+/// host is still counted. A host that keeps a stable window (no stall) for
+/// longer than this resets the counter, so a flaky-but-working strategy never
+/// rotates away.
+const STALL_EVIDENCE_WINDOW_SECS: u64 = 120;
 
 /// Seconds an outbound voice UDP flow may go without a reply before it is
 /// reported as stalled in the log. It is never dropped: voice has no TCP
@@ -2984,11 +3141,18 @@ fn detect_host_strategy(sni: &str, inner: &EngineInner, failed: &[Strategy]) -> 
     let ports = &inner.probe_ports;
     let preferred = inner.preferred.lock().ok().and_then(|value| *value);
     let mut candidates = Vec::new();
-    if let Some(strategy) = preferred {
-        if !failed.contains(&strategy)
-            && !matches!(strategy.kind, StrategyKind::Auto | StrategyKind::None)
-        {
-            candidates.push(strategy);
+    // A strategy learned for another host is tried first only for generic
+    // hosts. For YouTube/Discord the service profile order is authoritative:
+    // a preferred strategy confirmed elsewhere must not override zapret's
+    // profile order (the log showed www.youtube.com repeatedly trying a
+    // strategy that was only confirmed by a sibling's accidental window).
+    if !is_youtube_host(sni) && !is_discord_host(sni) {
+        if let Some(strategy) = preferred {
+            if !failed.contains(&strategy)
+                && !matches!(strategy.kind, StrategyKind::Auto | StrategyKind::None)
+            {
+                candidates.push(strategy);
+            }
         }
     }
     for candidate in host_probe_candidates(sni, false, &inner.config.strategy_candidates) {
@@ -3756,10 +3920,12 @@ mod tests {
             window: 65535,
             checksum: 0,
         };
-        // First transmission and the first retransmission are not yet a stall.
+        // First transmission and the first two retransmissions are not yet a
+        // stall: the server may still be slow.
         assert!(!engine.inner.note_tcp_stall("rr---sn google", &tcp, now));
         assert!(!engine.inner.note_tcp_stall("rr---sn google", &tcp, now));
-        // The second retransmission of the same sequence number is.
+        assert!(!engine.inner.note_tcp_stall("rr---sn google", &tcp, now));
+        // The third retransmission of the same sequence number is.
         assert!(engine.inner.note_tcp_stall("rr---sn google", &tcp, now));
         // The stall is reported once per connection: another retransmission of
         // the same sequence number must not rotate the host again immediately.
@@ -3878,7 +4044,8 @@ mod tests {
             data: ipv4_packet(&payload),
             addr: vec![0u8; 64],
         };
-        for _ in 0..3 {
+        // First transmission plus TCP_STALL_RETRANSMISSIONS retransmissions.
+        for _ in 0..(1 + TCP_STALL_RETRANSMISSIONS) {
             engine.inner.process(&packet);
         }
         assert_eq!(stats.lock().unwrap().stall_reprobes, 1);
@@ -3893,6 +4060,88 @@ mod tests {
             Some(&HostState::Ready(next)),
             "the base domain rotates together with the host"
         );
+    }
+
+    #[test]
+    fn confirmed_strategy_survives_a_single_stall() {
+        let payload = tls::tests::real_client_hello();
+        let backend = RecordingBackend::new();
+        let mut dpi = config();
+        dpi.mode = "smart".to_string();
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let engine = Engine::new(
+            EngineConfig::from(&dpi, Strategy::new(StrategyKind::Auto)),
+            Arc::clone(&backend) as Arc<dyn Backend>,
+            Arc::clone(&stats),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Logger::new(16),
+            probe::new_probe_ports(),
+        );
+        let confirmed = Strategy {
+            kind: StrategyKind::FakeBadseqSplit,
+            position: 1,
+            ttl: 0,
+        };
+        engine.inner.host_cache.lock().unwrap().insert(
+            "www.youtube.com".to_string(),
+            HostState::Ready(confirmed),
+        );
+        engine
+            .inner
+            .confirmed
+            .lock()
+            .unwrap()
+            .insert("www.youtube.com".to_string(), confirmed);
+        let packet = Packet {
+            data: ipv4_packet(&payload),
+            addr: vec![0u8; 64],
+        };
+        // One stalled connection (first transmission + retransmissions) must
+        // not rotate a strategy that was confirmed by real traffic: the log
+        // showed the host cycling through the whole profile every few seconds.
+        for _ in 0..(1 + TCP_STALL_RETRANSMISSIONS) {
+            engine.inner.process(&packet);
+        }
+        assert_eq!(stats.lock().unwrap().stall_reprobes, 0);
+        assert_eq!(
+            engine.inner.host_cache.lock().unwrap().get("www.youtube.com"),
+            Some(&HostState::Ready(confirmed)),
+            "a confirmed strategy stays after one stalled connection"
+        );
+        // Repeated stalled connections without a stable window in between do
+        // rotate it: the strategy has really stopped working.
+        for connection in 0..STALLS_BEFORE_ROTATE_CONFIRMED {
+            let mut stalled = packet.clone();
+            // A new connection has a new source port and sequence number.
+            let header = 20usize;
+            stalled.data[header..header + 2].copy_from_slice(&(52100 + connection as u16).to_be_bytes());
+            let seq_offset = header + 4;
+            let seq = u32::from_be_bytes([
+                stalled.data[seq_offset],
+                stalled.data[seq_offset + 1],
+                stalled.data[seq_offset + 2],
+                stalled.data[seq_offset + 3],
+            ]);
+            stalled.data[seq_offset..seq_offset + 4]
+                .copy_from_slice(&(seq.wrapping_add(100_000 * (connection as u32 + 1))).to_be_bytes());
+            for _ in 0..(1 + TCP_STALL_RETRANSMISSIONS) {
+                engine.inner.process(&stalled);
+            }
+        }
+        assert_eq!(
+            stats.lock().unwrap().stall_reprobes,
+            1,
+            "a confirmed strategy rotates after repeated stalled connections"
+        );
+        let cache = engine.inner.host_cache.lock().unwrap();
+        match cache.get("www.youtube.com") {
+            Some(HostState::Ready(strategy)) => assert_ne!(
+                *strategy, confirmed,
+                "the host must move to the next profile candidate"
+            ),
+            other => panic!("expected a concrete strategy, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3919,7 +4168,8 @@ mod tests {
             data: ipv4_packet(&payload),
             addr: vec![0u8; 64],
         };
-        for _ in 0..3 {
+        // First transmission plus TCP_STALL_RETRANSMISSIONS retransmissions.
+        for _ in 0..(1 + TCP_STALL_RETRANSMISSIONS) {
             engine.inner.process(&packet);
         }
         assert_eq!(stats.lock().unwrap().stall_reprobes, 1);

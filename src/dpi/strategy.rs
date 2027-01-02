@@ -257,6 +257,18 @@ impl Strategy {
         }
     }
 
+    /// Split position actually used by the fake+split strategies: an explicit
+    /// position, or the default 2 (after the TLS record header, like zapret's
+    /// `fake,split2`). Shown in the log so two strategies of the same kind are
+    /// distinguishable.
+    fn effective_split_position(self) -> usize {
+        if self.position == 0 {
+            2
+        } else {
+            self.position
+        }
+    }
+
     /// Human readable description shown in the UI and logs.
     pub fn describe(self) -> String {
         match self.kind {
@@ -300,23 +312,47 @@ impl Strategy {
             StrategyKind::FakeMd5Sig => {
                 "Фейковый ClientHello с опцией TCP MD5 (md5sig)".to_string()
             }
-            StrategyKind::FakeSplit => {
-                "Фейковый ClientHello + разделение настоящего".to_string()
+            StrategyKind::FakeSplit if self.position == 0 => {
+                "Фейковый ClientHello + разделение настоящего внутри SNI".to_string()
             }
-            StrategyKind::FakeDisorder => {
+            StrategyKind::FakeSplit => {
+                format!(
+                    "Фейковый ClientHello + разделение настоящего (позиция {})",
+                    self.position
+                )
+            }
+            StrategyKind::FakeDisorder if self.position == 0 => {
                 "Фейковый ClientHello + обратный порядок сегментов".to_string()
             }
+            StrategyKind::FakeDisorder => {
+                format!(
+                    "Фейковый ClientHello + обратный порядок сегментов (позиция {})",
+                    self.position
+                )
+            }
             StrategyKind::FakeMd5SigSplit => {
-                "Фейковый ClientHello (md5sig) + разделение настоящего".to_string()
+                format!(
+                    "Фейковый ClientHello (md5sig) + разделение настоящего (позиция {})",
+                    self.effective_split_position()
+                )
             }
             StrategyKind::FakeMd5SigDisorder => {
-                "Фейковый ClientHello (md5sig) + обратный порядок сегментов".to_string()
+                format!(
+                    "Фейковый ClientHello (md5sig) + обратный порядок сегментов (позиция {})",
+                    self.effective_split_position()
+                )
             }
             StrategyKind::FakeBadseqSplit => {
-                "Фейковый ClientHello (badseq) + разделение настоящего".to_string()
+                format!(
+                    "Фейковый ClientHello (badseq) + разделение настоящего (позиция {})",
+                    self.effective_split_position()
+                )
             }
             StrategyKind::FakeBadseqDisorder => {
-                "Фейковый ClientHello (badseq) + обратный порядок сегментов".to_string()
+                format!(
+                    "Фейковый ClientHello (badseq) + обратный порядок сегментов (позиция {})",
+                    self.effective_split_position()
+                )
             }
             StrategyKind::TlsRec if self.position == 0 => {
                 "Разбиение ClientHello на две TLS-записи (tlsrec)".to_string()
@@ -341,19 +377,31 @@ impl Strategy {
                 "Фейковый ClientHello с устаревшей опцией TCP timestamp (ts)".to_string()
             }
             StrategyKind::FakeTsSplit => {
-                "Фейковый ClientHello (ts) + разделение настоящего".to_string()
+                format!(
+                    "Фейковый ClientHello (ts) + разделение настоящего (позиция {})",
+                    self.effective_split_position()
+                )
             }
             StrategyKind::FakeTsDisorder => {
-                "Фейковый ClientHello (ts) + обратный порядок сегментов".to_string()
+                format!(
+                    "Фейковый ClientHello (ts) + обратный порядок сегментов (позиция {})",
+                    self.effective_split_position()
+                )
             }
             StrategyKind::FakeTlsRec => {
                 "Фейковый ClientHello + две TLS-записи настоящего".to_string()
             }
             StrategyKind::FakeTtlSplit => {
-                "Фейковый ClientHello с низким TTL + разделение настоящего".to_string()
+                format!(
+                    "Фейковый ClientHello с низким TTL + разделение настоящего (позиция {})",
+                    self.effective_split_position()
+                )
             }
             StrategyKind::FakeTtlDisorder => {
-                "Фейковый ClientHello с низким TTL + обратный порядок сегментов".to_string()
+                format!(
+                    "Фейковый ClientHello с низким TTL + обратный порядок сегментов (позиция {})",
+                    self.effective_split_position()
+                )
             }
             StrategyKind::FakeBadseqTlsRec => {
                 "Фейковый ClientHello (badseq) + две TLS-записи настоящего".to_string()
@@ -616,5 +664,36 @@ mod tests {
     fn none_is_inactive() {
         assert!(!Strategy::new(StrategyKind::None).is_active());
         assert!(Strategy::new(StrategyKind::Split).is_active());
+    }
+
+    #[test]
+    fn describe_distinguishes_split_positions() {
+        // Two fake+split strategies with different split positions must not
+        // produce the same log text: the log showed "switching to" the same
+        // strategy when only the position changed.
+        let first = Strategy {
+            kind: StrategyKind::FakeBadseqSplit,
+            position: 1,
+            ttl: 0,
+        };
+        let second = Strategy {
+            kind: StrategyKind::FakeBadseqSplit,
+            position: 2,
+            ttl: 0,
+        };
+        assert_ne!(first.describe(), second.describe());
+        assert!(first.describe().contains("позиция 1"));
+        assert!(second.describe().contains("позиция 2"));
+        // Position 0 means zapret's default split2.
+        let default = Strategy::new(StrategyKind::FakeBadseqSplit);
+        assert!(default.describe().contains("позиция 2"));
+        assert_ne!(
+            Strategy::new(StrategyKind::FakeTsSplit).describe(),
+            Strategy::new(StrategyKind::FakeTsDisorder).describe()
+        );
+        assert_ne!(
+            Strategy::new(StrategyKind::FakeSplit).describe(),
+            Strategy::new(StrategyKind::FakeDisorder).describe()
+        );
     }
 }

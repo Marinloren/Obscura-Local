@@ -492,6 +492,34 @@
   wait for a running base-domain probe instead of starting their own.
 - `cargo test`: 209 passed, 0 failed, 1 ignored.
 
+## 1.6.6 — rotation storm fix (diagnosed from obscura.log)
+- `obscura.log` from 1.6.5 showed hosts (`www.youtube.com`, `discord.com`,
+  `cdn.discordapp.com`, `rr*.googlevideo.com`, ...) rotating through the whole
+  profile every 5–20 s: a stall was reported after two ClientHello
+  retransmissions, the strategy was switched on the retransmission, and 8 s
+  later the passive confirmation marked it as working and reset the failed
+  list — an endless loop that broke connections that were already working
+  and made YouTube/Discord slow and unstable.
+- Stall detection is more conservative: a stall is reported after three
+  ClientHello retransmissions (instead of two).
+- A strategy confirmed by real traffic is now sticky: one stalled connection
+  keeps it (logged as INFO, not WARN), and the host rotates only after
+  `STALLS_BEFORE_ROTATE_CONFIRMED = 3` stalled connections without a clean
+  passive-confirmation window between them.
+- Passive confirmation (`remember`) no longer clears the rotation failure
+  list, no longer rewrites the base domain on every repeated confirmation, and
+  only logs/updates `preferred` on a new confirmation; the cache is written to
+  disk only when something changed.
+- Sibling subdomains with their own confirmed strategy are no longer rotated
+  when a neighbour rotates; an unconfirmed fallback is not shared to siblings
+  that already have a strategy.
+- `preferred` (learned for another host) no longer overrides the YouTube /
+  Discord service profile order during probing.
+- `Strategy::describe()` now includes the split position for fake+split /
+  fake+disorder variants, so switching `fake-badseq-split:1` → `:2` is visible
+  in the log instead of looking like switching to the same strategy.
+- `cargo test`: 211 passed, 0 failed, 1 ignored.
+
 ## Next (not promised)
 - Firewall leak protection, only after platform-specific tests.
 - Packaging: installers, systemd unit hardening, autostart.
